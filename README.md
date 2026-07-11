@@ -1,2 +1,0 @@
-# trident-ai
-
