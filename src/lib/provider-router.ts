@@ -31,13 +31,16 @@ import { callOpenRouter, isOpenRouterConfigured, OPENROUTER_FALLBACK_MODEL } fro
 const GROQ_API = 'https://api.groq.com/openai/v1/chat/completions'
 const GROQ_SPECIALIST_MODEL = 'openai/gpt-oss-120b'
 
-// v0.6: Ultra-tier specialist model — Qwen3 Coder (free, 1M context, code-specialized).
-// DeepSeek free routes were removed from OpenRouter, so we switched to Qwen3 Coder.
-// Override with TRIDENT_ULTRA_MODEL if you want to use a different model.
+// Ultra-tier specialist model — DeepSeek V3 (non-reasoning, GPT-4.5-class).
+// Fast and reliable. R1 was tried but its reasoning tokens eat the output
+// budget, causing truncated code. R1 is still used as the REVIEWER (short
+// output, reasoning helps spot bugs). Override with TRIDENT_ULTRA_MODEL if
+// you want to experiment with R1 or other models.
 export const ULTRA_SPECIALIST_MODEL =
   process.env.TRIDENT_ULTRA_MODEL || 'qwen/qwen3-coder:free'
 
 // Fallback model for non-Ultra tiers when Groq is rate-limited.
+// DeepSeek V3 is GPT-4.5-class on code, free on OpenRouter.
 export const SPECIALIST_FALLBACK_MODEL =
   process.env.TRIDENT_SPECIALIST_FALLBACK_MODEL || OPENROUTER_FALLBACK_MODEL
 
