@@ -47,6 +47,7 @@ import {
   FileCode,
   Sparkles,
   Play,
+  CreditCard,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import JSZip from 'jszip'
@@ -174,12 +175,15 @@ async function downloadFilesAsZip(files: ExtractedFile[]) {
 function AgentAvatar({ size = 'sm', useTritos = false }: { size?: 'sm' | 'md', useTritos?: boolean }) {
   const dim = size === 'md' ? 'w-9 h-9' : 'w-8 h-8'
   return (
-    <div className={`${dim} rounded-full flex items-center justify-center shrink-0 ${useTritos ? 'bg-primary/10 ring-1 ring-primary/20' : 'bg-accent ring-1 ring-border'}`}>
-      {useTritos ? (
-        <Image src="/tritos-icon.png" alt="Tritos" width={28} height={28} quality={100} className="w-4 h-4 rounded-sm" />
-      ) : (
-        <Sparkles className="w-4 h-4 text-primary" />
-      )}
+    <div className={`${dim} rounded-full flex items-center justify-center shrink-0 ${useTritos ? 'bg-purple-500/10 ring-1 ring-purple-500/20' : 'bg-accent ring-1 ring-border'}`}>
+      <Image
+        src={useTritos ? '/trident-logo-purple.png' : '/trident-logo.png'}
+        alt={useTritos ? 'Tritos' : 'TridentAI'}
+        width={20}
+        height={20}
+        quality={100}
+        className="w-4 h-4 object-contain"
+      />
     </div>
   )
 }
@@ -1074,9 +1078,9 @@ function SidebarContent({ onClose }: { onClose?: () => void }) {
           variant="ghost"
           size="sm"
           className="w-full justify-start gap-2 text-muted-foreground hover:text-foreground text-xs"
-          onClick={() => setView('landing')}
+          onClick={() => { window.location.href = '/' }}
         >
-          <ChevronLeft className="w-3.5 h-3.5" /> Back to Home
+          <Plus className="w-3.5 h-3.5" /> New Chat
         </Button>
       </div>
     </div>
@@ -1103,9 +1107,9 @@ function ModelScalePicker({ compact = false }: { compact?: boolean }) {
           title={`Switch to ${isTritos ? 'Normal' : 'Tritos'}`}
         >
           {isTritos ? (
-            <Image src="/tritos-icon.png" alt="" width={14} height={14} quality={100} className="w-3.5 h-3.5 rounded-sm" />
+            <Image src="/trident-logo-purple.png" alt="" width={14} height={14} quality={100} className="w-3.5 h-3.5 object-contain" />
           ) : (
-            <Sparkles className="w-3.5 h-3.5 text-primary" />
+            <Image src="/trident-logo.png" alt="" width={14} height={14} quality={100} className="w-3.5 h-3.5 object-contain" />
           )}
           <span className="font-medium">{isTritos ? 'Tritos' : 'Normal'}</span>
         </button>
@@ -1119,7 +1123,9 @@ function ModelScalePicker({ compact = false }: { compact?: boolean }) {
                 onClick={() => isTritos ? setTritosScale(s as TritosScale) : setNormalScale(s as NormalScale)}
                 className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
                   active
-                    ? 'bg-primary/10 text-primary'
+                    ? isTritos
+                      ? 'bg-purple-500/10 text-purple-400'
+                      : 'bg-primary/10 text-primary'
                     : 'text-muted-foreground hover:text-foreground hover:bg-accent'
                 }`}
               >
@@ -1145,9 +1151,9 @@ function ModelScalePicker({ compact = false }: { compact?: boolean }) {
         </button>
         <button
           onClick={() => setModelChoice('tritos')}
-          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${isTritos ? 'bg-primary/15 text-primary' : 'text-muted-foreground hover:text-foreground'}`}
+          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${isTritos ? 'bg-purple-500/15 text-purple-400' : 'text-muted-foreground hover:text-foreground'}`}
         >
-          <Image src="/tritos-icon.png" alt="" width={14} height={14} quality={100} className="w-3.5 h-3.5 rounded-sm" />
+          <Image src="/trident-logo-purple.png" alt="" width={14} height={14} quality={100} className="w-3.5 h-3.5 object-contain" />
           Tritos
         </button>
       </div>
@@ -1163,7 +1169,9 @@ function ModelScalePicker({ compact = false }: { compact?: boolean }) {
               onClick={() => isTritos ? setTritosScale(s as TritosScale) : setNormalScale(s as NormalScale)}
               className={`px-2.5 py-1 rounded-md text-[10px] font-medium transition-colors border ${
                 active
-                  ? 'bg-primary/10 border-primary/30 text-primary'
+                  ? isTritos
+                    ? 'bg-purple-500/10 border-purple-500/30 text-purple-400'
+                    : 'bg-primary/10 border-primary/30 text-primary'
                   : 'border-border text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -1174,20 +1182,20 @@ function ModelScalePicker({ compact = false }: { compact?: boolean }) {
       </div>
 
       {isTritos && (
-        <div className="px-2.5 py-2 rounded-lg bg-primary/5 border border-primary/20 flex items-center gap-2">
+        <div className="px-2.5 py-2 rounded-lg bg-purple-500/5 border border-purple-500/20 flex items-center gap-2">
           <Image
-            src="/tritos-icon.png"
+            src="/trident-logo-purple.png"
             alt="Tritos"
             width={28}
             height={28}
             quality={100}
-            className="w-7 h-7 shrink-0 rounded-md ring-1 ring-primary/20"
+            className="w-7 h-7 shrink-0 object-contain"
           />
           <div className="flex flex-col gap-0.5 min-w-0">
-            <span className="text-[10px] font-semibold text-primary leading-tight">
+            <span className="text-[10px] font-semibold text-purple-400 leading-tight">
               Tritos Mode Active — {getTritosScaleLabel(tritosScale)}
             </span>
-            <span className="text-[9px] text-primary/70 leading-tight">
+            <span className="text-[9px] text-purple-400/70 leading-tight">
               Playtests every output · Upgrades prompts · Questions its own assumptions
               {tritosScale === 'ultra' && ' · Runs an adversarial edge-case pass too'}
             </span>
@@ -1198,6 +1206,123 @@ function ModelScalePicker({ compact = false }: { compact?: boolean }) {
   )
 }
 
+// ─── Pricing / Subscription dialog ───────────────────────────────────────────
+
+function PricingDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+  const tiers = [
+    {
+      name: 'Free',
+      price: '$0',
+      period: 'forever',
+      tagline: 'For hobbyists & students',
+      features: [
+        'All 5 specialist agents',
+        'Normal + Tritos models',
+        'Standard scale (Draft → Ultra)',
+        'Chat history (saved locally)',
+        'Community support',
+      ],
+      cta: 'Current Plan',
+      ctaDisabled: true,
+      highlighted: false,
+    },
+    {
+      name: 'Hobby',
+      price: '$4',
+      period: '/month',
+      tagline: 'For indie devs',
+      features: [
+        'Everything in Free',
+        'Priority queue (faster responses)',
+        'Larger context window',
+        'More fix passes on Ultra',
+        'No rate limits',
+        'Email support',
+      ],
+      cta: 'Upgrade to Hobby',
+      ctaDisabled: false,
+      highlighted: true,
+    },
+    {
+      name: 'Pro',
+      price: '$8',
+      period: '/month',
+      tagline: 'For power users',
+      features: [
+        'Everything in Hobby',
+        'Team workspaces (coming soon)',
+        'API access (coming soon)',
+        'Cross-device sync',
+        'Export conversations (JSON, MD)',
+        'Priority support',
+      ],
+      cta: 'Upgrade to Pro',
+      ctaDisabled: false,
+      highlighted: false,
+    },
+  ]
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl bg-card border-border">
+        <DialogHeader>
+          <DialogTitle className="text-lg font-semibold text-foreground flex items-center gap-2">
+            <Image src="/trident-logo.png" alt="" width={24} height={24} quality={100} className="w-6 h-6 object-contain" />
+            Subscription & Pricing
+          </DialogTitle>
+        </DialogHeader>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4">
+          {tiers.map((tier) => (
+            <div
+              key={tier.name}
+              className={`relative rounded-xl border p-4 flex flex-col ${
+                tier.highlighted
+                  ? 'border-primary/40 bg-primary/5'
+                  : 'border-border bg-background'
+              }`}
+            >
+              {tier.highlighted && (
+                <span className="absolute -top-2 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-primary text-primary-foreground text-[10px] font-semibold">
+                  POPULAR
+                </span>
+              )}
+              <h3 className="text-sm font-semibold text-foreground mb-0.5">{tier.name}</h3>
+              <p className="text-[11px] text-muted-foreground mb-3">{tier.tagline}</p>
+              <div className="flex items-baseline gap-1 mb-4">
+                <span className="text-2xl font-bold text-foreground">{tier.price}</span>
+                <span className="text-xs text-muted-foreground">{tier.period}</span>
+              </div>
+              <ul className="space-y-1.5 mb-4 flex-1">
+                {tier.features.map((f, i) => (
+                  <li key={i} className="flex items-start gap-1.5 text-[11px] text-foreground/80">
+                    <Check className="w-3 h-3 text-primary mt-0.5 shrink-0" />
+                    <span>{f}</span>
+                  </li>
+                ))}
+              </ul>
+              <button
+                disabled={tier.ctaDisabled}
+                className={`w-full py-2 rounded-lg text-xs font-medium transition-colors ${
+                  tier.ctaDisabled
+                    ? 'bg-muted text-muted-foreground cursor-default'
+                    : tier.highlighted
+                    ? 'bg-primary text-primary-foreground hover:bg-primary/90'
+                    : 'bg-accent text-foreground hover:bg-accent/80'
+                }`}
+              >
+                {tier.cta}
+              </button>
+            </div>
+          ))}
+        </div>
+        <p className="text-[11px] text-muted-foreground text-center mt-4">
+          Core features remain free forever. Paid tiers support development and add power features.
+        </p>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 // ─── Main chat view ──────────────────────────────────────────────────────────
 
 export function ChatView() {
@@ -1205,6 +1330,21 @@ export function ChatView() {
   const [queueUpdate, setQueueUpdate] = useState<QueueUpdate | null>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  // Rotating welcome message — picks one randomly on each page load, like Claude
+  const welcomeMessage = useMemo(() => {
+    const messages = [
+      'What are you building?',
+      'What will you create today?',
+      'Ready to build something great?',
+      'Let\'s make something awesome.',
+      'What\'s your next project?',
+      'Build. Test. Ship.',
+      'What game will you make?',
+      'Start building your vision.',
+    ]
+    return messages[Math.floor(Math.random() * messages.length)]
+  }, [])
 
   const {
     conversations,
@@ -1225,6 +1365,7 @@ export function ChatView() {
   } = useAppStore()
 
   const [previewAllOpen, setPreviewAllOpen] = useState(false)
+  const [pricingOpen, setPricingOpen] = useState(false)
 
   const activeConversation = conversations.find((c) => c.id === activeConversationId)
   const messages = activeConversation?.messages || []
@@ -1432,16 +1573,16 @@ export function ChatView() {
         {/* Settings */}
         <ConnectionSettings compact />
 
-        <div className="flex-1" />
-
-        {/* Back to home */}
+        {/* Subscription / Pricing */}
         <button
-          onClick={() => setView('landing')}
+          onClick={() => setPricingOpen(true)}
           className="w-9 h-9 flex items-center justify-center rounded-lg hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
-          title="Back to Home"
+          title="Subscription & Pricing"
         >
-          <ChevronLeft className="w-[18px] h-[18px]" />
+          <CreditCard className="w-[18px] h-[18px]" />
         </button>
+
+        <div className="flex-1" />
 
         {/* User avatar / login (always at bottom) */}
         <UserMenu />
@@ -1452,7 +1593,7 @@ export function ChatView() {
         <SheetContent side="left" className="w-72 p-0 bg-card border-border">
           <SheetHeader className="p-4 pb-0">
             <SheetTitle className="flex items-center gap-2 text-sm">
-              <Image src="/logo.png" alt="Trident AI" width={600} height={540} quality={100} className="h-8 w-auto" />
+              <Image src="/trident-logo.png" alt="Trident AI" width={32} height={32} quality={100} className="h-8 w-8 object-contain" />
             </SheetTitle>
           </SheetHeader>
           <SidebarContent onClose={() => setSidebarOpen(false)} />
@@ -1470,12 +1611,13 @@ export function ChatView() {
             >
               <Menu className="w-[18px] h-[18px]" />
             </button>
-            <Image src="/logo.png" alt="Trident AI" width={600} height={540} quality={100} className="h-7 w-auto" />
+            <Image src="/trident-logo.png" alt="Trident AI" width={28} height={28} quality={100} className="h-7 w-7 object-contain" />
             {isGenerating && (
               <span className="text-xs text-muted-foreground ml-1">Generating…</span>
             )}
           </div>
           <PreviewAllDialog files={allConversationFiles} open={previewAllOpen} onOpenChange={setPreviewAllOpen} />
+          <PricingDialog open={pricingOpen} onOpenChange={setPricingOpen} />
         </header>
 
         {messages.length === 0 ? (
@@ -1487,10 +1629,10 @@ export function ChatView() {
               transition={{ duration: 0.4 }}
               className="flex flex-col items-center w-full max-w-[680px]"
             >
-              {/* Star icon + welcome text */}
-              <div className="flex items-center gap-2.5 mb-8">
-                <Sparkles className="w-7 h-7 text-primary" />
-                <h1 className="text-2xl font-medium text-foreground">What are you building?</h1>
+              {/* Trident logo + rotating welcome text */}
+              <div className="flex items-center gap-3 mb-8">
+                <Image src="/trident-logo.png" alt="TridentAI" width={40} height={40} quality={100} className="w-9 h-9 object-contain" />
+                <h1 className="text-2xl font-medium text-foreground">{welcomeMessage}</h1>
               </div>
 
               {/* Input (centered, Claude-style pill) */}

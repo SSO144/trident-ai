@@ -113,6 +113,38 @@ export const AGENTS = [
   { key: 'code_reviewer', name: 'Code Reviewer', emoji: '🔍', model: 'DeepSeek-V2-Lite', desc: 'Bug hunting, optimization, security' },
 ]
 
+// ─── Conversation persistence (localStorage + Supabase) ─────────────────────
+
+const CONVERSATIONS_STORAGE_KEY = 'trident_conversations'
+
+function loadPersistedConversations(): Conversation[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = localStorage.getItem(CONVERSATIONS_STORAGE_KEY)
+    if (!raw) return []
+    const data = JSON.parse(raw)
+    if (!Array.isArray(data)) return []
+    return data
+  } catch {
+    return []
+  }
+}
+
+function persistConversations(conversations: Conversation[]) {
+  if (typeof window === 'undefined') return
+  try {
+    // Cap at 50 conversations to avoid blowing localStorage quota
+    const toStore = conversations.slice(0, 50)
+    localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(toStore))
+  } catch (e) {
+    // If quota exceeded, try storing fewer conversations
+    try {
+      const toStore = conversations.slice(0, 10)
+      localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(toStore))
+    } catch {}
+  }
+}
+
 // ─── Persistent token storage (per-device, per-month) ──────────────────────
 
 function getDeviceId(): string {
@@ -250,7 +282,7 @@ const persisted = loadPersistedTokens()
 export const useAppStore = create<AppState>((set, get) => ({
   view: 'landing',
   setView: (view) => set({ view }),
-  conversations: [],
+  conversations: loadPersistedConversations(),
   activeConversationId: null,
   createConversation: () => {
     const id = `conv-${Date.now()}`
@@ -260,16 +292,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       messages: [],
       createdAt: Date.now(),
     }
-    set((s) => ({
-      conversations: [conv, ...s.conversations],
-      activeConversationId: id,
-      view: 'chat',
-    }))
+    set((s) => {
+      const updated = [conv, ...s.conversations]
+      persistConversations(updated)
+      return {
+        conversations: updated,
+        activeConversationId: id,
+        view: 'chat',
+      }
+    })
     return id
   },
   addMessage: (convId, message) => {
-    set((s) => ({
-      conversations: s.conversations.map((c) =>
+    set((s) => {
+      const updated = s.conversations.map((c) =>
         c.id === convId
           ? {
               ...c,
@@ -279,8 +315,10 @@ export const useAppStore = create<AppState>((set, get) => ({
                 : c.title,
             }
           : c
-      ),
-    }))
+      )
+      persistConversations(updated)
+      return { conversations: updated }
+    })
   },
   setActiveConversation: (id) => set({ activeConversationId: id, view: 'chat' }),
   isGenerating: false,

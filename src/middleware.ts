@@ -1,23 +1,22 @@
 // ─── Auth middleware ────────────────────────────────────────────────────────
-// Protects all routes except /login and /api/auth/* (the OAuth callback).
-// If not logged in → redirect to /login.
-// If logged in and on /login → redirect to /.
+// Protects PAGE routes only. API routes handle their own auth via auth()
+// inside the route handler — middleware doesn't touch them.
 //
-// This runs on every request before the page renders, so unauthenticated
-// users never see the chat UI.
+// If not logged in → redirect to /login.
 
 export { auth as middleware } from '@/auth'
 
 export const config = {
   matcher: [
     /*
-     * Match all request paths except:
-     * - _next/static (static files)
-     * - _next/image (image optimization)
-     * - favicon.ico, logos, public assets
-     * - api/auth/* (OAuth callbacks — must be public)
+     * Match all PAGE paths except:
+     * - _next/static, _next/image (Next.js internals)
+     * - All public assets (favicons, logos, images, etc.)
+     * - api/* (API routes handle their own auth — don't gate them here,
+     *   otherwise fetch calls from the client may fail due to redirect
+     *   responses instead of JSON)
      * - login (the login page itself)
      */
-    '/((?!_next/static|_next/image|favicon.ico|favicon-16x16.png|favicon-32x32.png|apple-touch-icon.png|logo.png|logo.svg|logo-icon.png|logo-icon-lg.png|mascot.png|tritos.png|tritos-icon.png|agent-avatar.png|banner.png|robots.txt|api/auth|login).*)',
+    '/((?!_next/static|_next/image|favicon.ico|favicon-16x16.png|favicon-32x32.png|apple-touch-icon.png|logo.png|logo.svg|logo-icon.png|logo-icon-lg.png|mascot.png|tritos.png|tritos-icon.png|agent-avatar.png|banner.png|robots.txt|api|login).*)',
   ],
 }
