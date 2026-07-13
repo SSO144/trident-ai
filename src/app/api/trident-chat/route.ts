@@ -249,10 +249,12 @@ function getThinkingParams(level: number): ThinkingParams {
   // request doesn't dominate the whole org's per-minute budget. This is the
   // Normal model's own scale (Draft/Standard/Extended/Ultra) — separate from
   // Tritos, which is picked as its own model track with its own scale.
+  // v0.6: Extended now routes through OpenRouter (bypass Groq) so we can
+  // afford a larger output budget without hitting the 8K TPM cap.
   if (tier === 'draft') return { temperature: 0.4, maxTokens: 800, topP: 0.85, tier }
-  if (tier === 'standard') return { temperature: 0.6, maxTokens: 3000, topP: 0.9, tier } // 2500 input + 3000 output = 5500, leaves ~2500 headroom
-  if (tier === 'extended') return { temperature: 0.65, maxTokens: 4200, topP: 0.9, tier } // 2500 input + 4200 output = 6700, leaves ~1300 headroom
-  return { temperature: 0.7, maxTokens: 5000, topP: 0.92, tier }
+  if (tier === 'standard') return { temperature: 0.6, maxTokens: 3000, topP: 0.9, tier }
+  if (tier === 'extended') return { temperature: 0.65, maxTokens: 6000, topP: 0.9, tier }
+  return { temperature: 0.7, maxTokens: 8000, topP: 0.92, tier }
 }
 
 // ─── Tier system prompts (agent-specific — cuts ~300-500 tokens/request vs

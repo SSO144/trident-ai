@@ -17,7 +17,7 @@ export default function LoginPage() {
     <div className="min-h-screen flex items-center justify-center bg-background px-4">
       <div className="w-full max-w-sm">
         <div className="flex flex-col items-center mb-8">
-          <Image src="/trident-logo.png" alt="Trident AI" width={64} height={64} quality={100} className="w-16 h-16 object-contain mb-4" />
+          <Image src="/logo.png" alt="Trident AI" width={600} height={540} quality={100} className="h-16 w-auto mb-4" />
           <div className="flex items-center gap-2 mb-2">
             <Sparkles className="w-5 h-5 text-primary" />
             <h1 className="text-xl font-medium text-foreground">Welcome back</h1>

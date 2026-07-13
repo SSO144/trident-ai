@@ -13,18 +13,20 @@
 
 const OPENROUTER_API = 'https://openrouter.ai/api/v1/chat/completions'
 
-// Defaults upgraded to free DeepSeek routes — much stronger than the old
-// mistral-7b / qwen-2.5-72b / llama-3.1-70b defaults. All free on OpenRouter.
+// v0.6: Updated free model routes. DeepSeek free routes were removed from
+// OpenRouter, so we switched to:
+//   - Qwen3 Coder (free, 1M context, purpose-built for code) for specialist
+//   - GPT-OSS-120B (free, 131K context, strong reasoning) for reviewer
+//   - Llama 3.3 70B (free, 131K context) as fallback
 // Override per-deployment via env vars if you want to swap to a different model.
 export const OPENROUTER_PROMPTFORGE_MODEL =
-  process.env.OPENROUTER_PROMPTFORGE_MODEL || 'deepseek/deepseek-chat-v3-0324:free'
+  process.env.OPENROUTER_PROMPTFORGE_MODEL || 'qwen/qwen3-coder:free'
 export const OPENROUTER_REVIEWER_MODEL =
-  process.env.OPENROUTER_REVIEWER_MODEL || 'deepseek/deepseek-r1:free'
-// Used when Groq is rate-limited — needs to be genuinely strong, not a cheap
-// one, since it's standing in for the specialist generation itself. DeepSeek
-// V3 is GPT-4.5-class on code and free on OpenRouter.
+  process.env.OPENROUTER_REVIEWER_MODEL || 'openai/gpt-oss-120b:free'
+// Used when Groq is rate-limited — needs to be genuinely strong since it's
+// standing in for the specialist generation itself.
 export const OPENROUTER_FALLBACK_MODEL =
-  process.env.OPENROUTER_FALLBACK_MODEL || 'deepseek/deepseek-chat-v3-0324:free'
+  process.env.OPENROUTER_FALLBACK_MODEL || 'meta-llama/llama-3.3-70b-instruct:free'
 
 export function isOpenRouterConfigured(): boolean {
   const key = process.env.OPENROUTER_API_KEY
