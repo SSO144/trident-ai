@@ -37,7 +37,7 @@ const GROQ_SPECIALIST_MODEL = 'openai/gpt-oss-120b'
 // output, reasoning helps spot bugs). Override with TRIDENT_ULTRA_MODEL if
 // you want to experiment with R1 or other models.
 export const ULTRA_SPECIALIST_MODEL =
-  process.env.TRIDENT_ULTRA_MODEL || 'qwen/qwen3-coder:free'
+  process.env.TRIDENT_ULTRA_MODEL || 'openai/gpt-oss-120b:free'
 
 // Fallback model for non-Ultra tiers when Groq is rate-limited.
 // DeepSeek V3 is GPT-4.5-class on code, free on OpenRouter.

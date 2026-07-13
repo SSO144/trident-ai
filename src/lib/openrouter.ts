@@ -17,14 +17,14 @@ const OPENROUTER_API = 'https://openrouter.ai/api/v1/chat/completions'
 // mistral-7b / qwen-2.5-72b / llama-3.1-70b defaults. All free on OpenRouter.
 // Override per-deployment via env vars if you want to swap to a different model.
 export const OPENROUTER_PROMPTFORGE_MODEL =
-  process.env.OPENROUTER_PROMPTFORGE_MODEL || 'qwen/qwen3-coder:free'
+  process.env.OPENROUTER_PROMPTFORGE_MODEL || 'openai/gpt-oss-120b:free'
 export const OPENROUTER_REVIEWER_MODEL =
   process.env.OPENROUTER_REVIEWER_MODEL || 'openai/gpt-oss-120b:free'
 // Used when Groq is rate-limited — needs to be genuinely strong, not a cheap
 // one, since it's standing in for the specialist generation itself. DeepSeek
 // V3 is GPT-4.5-class on code and free on OpenRouter.
 export const OPENROUTER_FALLBACK_MODEL =
-  process.env.OPENROUTER_FALLBACK_MODEL || 'meta-llama/llama-3.3-70b-instruct:free'
+  process.env.OPENROUTER_FALLBACK_MODEL || 'openai/gpt-oss-120b:free'
 
 export function isOpenRouterConfigured(): boolean {
   const key = process.env.OPENROUTER_API_KEY

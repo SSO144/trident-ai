@@ -17,6 +17,10 @@ import { callSpecialist, callSpecialistForFix, type SpecialistTier } from '@/lib
 import { detectFollowUp } from '@/lib/followup-detector'
 import { buildFileContext, MODIFICATION_MODE_PROMPT, type ProjectFile } from '@/lib/context-builder'
 import { auth } from '@/auth'
+import { getRelevantPatterns, shouldInjectPatterns } from '@/lib/rag-library'
+import { detectGameType, getGameTypeRequirements, getGameTypeDisplayName } from '@/lib/game-prompts'
+import { generatePlan, formatPlanForContext, type Plan } from '@/lib/planner'
+import { critiqueCode, formatCritiqueForFixPrompt } from '@/lib/critic'
 import { getOrCreateUser } from '@/lib/auth-helpers'
 
 // ─── TridentAI server-side chat engine ──────────────────────────────────────
@@ -801,6 +805,28 @@ export async function runChat(
       let testFixesApplied = 0
       if (!isReviewer && normalQualityConfig.maxFixPasses > 0 && timeLeft() > OPTIONAL_CHECK_MIN_MS) {
         let testResult = await testCode(message, content, servers, thinking.tier)
+
+        // v10: Run critique pass — finds specific, actionable issues the test agent might miss
+        if (timeLeft() > OPTIONAL_CHECK_MIN_MS) {
+          try {
+            const critique = await critiqueCode(message, content, servers)
+            if (critique.issues.length > 0) {
+              console.log(`[TridentAI] Critique found ${critique.issues.length} additional issues`)
+              const critiqueIssues = critique.issues.map(iss => ({
+                severity: 'major' as const,
+                description: `${iss.issue} — ${iss.fix}`,
+              }))
+              testResult = {
+                ...testResult,
+                issues: [...testResult.issues, ...critiqueIssues],
+                verdict: 'fix-needed' as const,
+              }
+            }
+          } catch (e) {
+            // Non-fatal — critique failure shouldn't block the pipeline
+          }
+        }
+
         testVerdict = testResult.verdict
         let fixPassesUsed = 0
 
@@ -914,6 +940,28 @@ export async function runChat(
       let testFixesApplied = 0
       if (!isReviewer && thinking.tier !== 'draft' && normalQualityConfig.maxFixPasses > 0 && timeLeft() > OPTIONAL_CHECK_MIN_MS) {
         let testResult = await testCode(message, content, servers, thinking.tier)
+
+        // v10: Run critique pass
+        if (timeLeft() > OPTIONAL_CHECK_MIN_MS) {
+          try {
+            const critique = await critiqueCode(message, content, servers)
+            if (critique.issues.length > 0) {
+              console.log(`[TridentAI] Critique found ${critique.issues.length} additional issues`)
+              const critiqueIssues = critique.issues.map(iss => ({
+                severity: 'major' as const,
+                description: `${iss.issue} — ${iss.fix}`,
+              }))
+              testResult = {
+                ...testResult,
+                issues: [...testResult.issues, ...critiqueIssues],
+                verdict: 'fix-needed' as const,
+              }
+            }
+          } catch (e) {
+            // Non-fatal
+          }
+        }
+
         testVerdict = testResult.verdict
         let fixPassesUsed = 0
 
@@ -1702,17 +1750,8 @@ export async function POST(req: NextRequest) {
     )
 
     if (resolvedModel === 'tritos') {
-      // ─── Tritos branch — separate model, not a thinking tier ────────────
-      // Scale-adaptive pipeline (see TRITOS_SCALE_CONFIG in lib/tritos.ts):
-      //   1. Tritos PromptForge (OpenRouter, falls back to Groq 20b) — SKIPPED on follow-ups
-      //   2. Routing (keyword + 20b fallback)
-      //   3. Specialist generates with skeptical prompt (Groq 120b, or
-      //      OpenRouter's fallback model if forceOpenRouterSpecialist)
-      //   4. Playtest (OpenRouter, falls back to Groq 20b)
-      //   5. Fix pass(es) — up to TRITOS_SCALE_CONFIG[scale].maxFixPasses
       const resolvedScale: TritosScale = scale ?? 'standard'
 
-      // v0.5: Detect follow-up — if so, skip PromptForge and pass project files
       const hasPreviousCode = !!(projectFiles && projectFiles.length > 0)
       const followUpCheck = detectFollowUp(message, hasPreviousCode)
       console.log(`[TridentAI] Tritos follow-up detection: ${followUpCheck.isFollowUp ? 'FOLLOW-UP' : 'from-scratch'} (${followUpCheck.reason})`)
@@ -1720,8 +1759,40 @@ export async function POST(req: NextRequest) {
       const tritosUpgrade = forceOpenRouterSpecialist
         ? { message, upgraded: false, reason: 'skipped (backup model request)', original: message }
         : await upgradePromptTritos(message, servers, { skipIfFollowUp: followUpCheck.isFollowUp })
+
+      // ─── v10 Quality Boosters: RAG + Plan + Game-Type ──────────────────
+      let enhancedTritosMsg = tritosUpgrade.message
+      let tritosPlan: Plan | null = null
+
+      if (!followUpCheck.isFollowUp && !forceOpenRouterSpecialist) {
+        // Detect game type
+        const gameType = detectGameType(message)
+        const gameRequirements = getGameTypeRequirements(gameType)
+        console.log(`[TridentAI] Game type: ${getGameTypeDisplayName(gameType)}`)
+
+        // Generate architecture plan (before coding)
+        tritosPlan = await generatePlan(message, servers)
+        if (tritosPlan.planText) {
+          console.log(`[TridentAI] Plan generated (${tritosPlan.planText.length} chars)`)
+        }
+
+        // Build enhanced message: RAG patterns + plan + game-type requirements + user message
+        const parts: string[] = []
+        if (shouldInjectPatterns(message)) {
+          parts.push(getRelevantPatterns(message, 5))
+        }
+        if (tritosPlan.planText) {
+          parts.push(formatPlanForContext(tritosPlan))
+        }
+        if (gameRequirements) {
+          parts.push(`\n${gameRequirements}`)
+        }
+        parts.push(`\n[USER REQUEST]\n${tritosUpgrade.message}`)
+        enhancedTritosMsg = parts.join('\n')
+      }
+
       const tritosResult = await runChatTritos(
-        tritosUpgrade.message,
+        enhancedTritosMsg,
         agent ?? null,
         history || [],
         servers,
@@ -1763,7 +1834,6 @@ export async function POST(req: NextRequest) {
     // Normal's own scale (draft/standard/extended/ultra) is still driven by
     // thinkingLevel internally — the UI maps its Model=Normal + Scale picker
     // to an equivalent thinkingLevel value when sending the request.
-    // v0.5: Detect follow-up — if so, skip PromptForge and pass project files
     const hasPreviousCode = !!(projectFiles && projectFiles.length > 0)
     const followUpCheck = detectFollowUp(message, hasPreviousCode)
     console.log(`[TridentAI] Normal follow-up detection: ${followUpCheck.isFollowUp ? 'FOLLOW-UP' : 'from-scratch'} (${followUpCheck.reason})`)
@@ -1772,8 +1842,35 @@ export async function POST(req: NextRequest) {
       ? { message, upgraded: false, reason: 'skipped (backup model request)', original: message }
       : await upgradePrompt(message, servers, { skipIfFollowUp: followUpCheck.isFollowUp })
 
+    // ─── v10 Quality Boosters: RAG + Plan + Game-Type ──────────────────
+    let enhancedNormalMsg = upgrade.message
+
+    if (!followUpCheck.isFollowUp && !forceOpenRouterSpecialist) {
+      const gameType = detectGameType(message)
+      const gameRequirements = getGameTypeRequirements(gameType)
+      console.log(`[TridentAI] Game type: ${getGameTypeDisplayName(gameType)}`)
+
+      const plan = await generatePlan(message, servers)
+      if (plan.planText) {
+        console.log(`[TridentAI] Plan generated (${plan.planText.length} chars)`)
+      }
+
+      const parts: string[] = []
+      if (shouldInjectPatterns(message)) {
+        parts.push(getRelevantPatterns(message, 5))
+      }
+      if (plan.planText) {
+        parts.push(formatPlanForContext(plan))
+      }
+      if (gameRequirements) {
+        parts.push(`\n${gameRequirements}`)
+      }
+      parts.push(`\n[USER REQUEST]\n${upgrade.message}`)
+      enhancedNormalMsg = parts.join('\n')
+    }
+
     const result = await runChat(
-      upgrade.message,
+      enhancedNormalMsg,
       agent ?? null,
       history || [],
       thinkingLevel ?? 0,
