@@ -21,6 +21,7 @@ import { getRelevantPatterns, shouldInjectPatterns } from '@/lib/rag-library'
 import { detectGameType, getGameTypeRequirements, getGameTypeDisplayName } from '@/lib/game-prompts'
 import { generatePlan, formatPlanForContext, type Plan } from '@/lib/planner'
 import { critiqueCode, formatCritiqueForFixPrompt } from '@/lib/critic'
+import { getVisualQualityMandate } from '@/lib/visual-mandate'
 import { getOrCreateUser } from '@/lib/auth-helpers'
 
 // ─── TridentAI server-side chat engine ──────────────────────────────────────
@@ -52,8 +53,8 @@ const SPECIALIST_MODEL = 'openai/gpt-oss-120b'
 // 1 token ≈ 4 chars for English, but code & non-English can be 2-3 chars per
 // token. We use 3.2 chars/token as a safe estimate.
 const CHARS_PER_TOKEN = 3.2
-const MAX_PROMPT_TOKENS = 2500           // hard cap on input prompt size
-const MAX_PROMPT_CHARS = MAX_PROMPT_TOKENS * CHARS_PER_TOKEN // ≈ 8,000 chars
+const MAX_PROMPT_TOKENS = 6000           // v11: raised from 2500 — quality boosters (RAG + plan + mandate) need more input room
+const MAX_PROMPT_CHARS = MAX_PROMPT_TOKENS * CHARS_PER_TOKEN // ≈ 19,000 chars
 
 // Tier type declared early so tier-adaptive constants below can use it.
 // 'ultracode' is Normal model's "Ultra" scale (kept as the internal string to
@@ -254,9 +255,9 @@ function getThinkingParams(level: number): ThinkingParams {
   // Normal model's own scale (Draft/Standard/Extended/Ultra) — separate from
   // Tritos, which is picked as its own model track with its own scale.
   if (tier === 'draft') return { temperature: 0.4, maxTokens: 800, topP: 0.85, tier }
-  if (tier === 'standard') return { temperature: 0.6, maxTokens: 3000, topP: 0.9, tier } // 2500 input + 3000 output = 5500, leaves ~2500 headroom
-  if (tier === 'extended') return { temperature: 0.65, maxTokens: 6000, topP: 0.9, tier }
-  return { temperature: 0.7, maxTokens: 5000, topP: 0.92, tier }
+  if (tier === 'standard') return { temperature: 0.6, maxTokens: 4000, topP: 0.9, tier }
+  if (tier === 'extended') return { temperature: 0.65, maxTokens: 8000, topP: 0.9, tier }
+  return { temperature: 0.7, maxTokens: 12000, topP: 0.92, tier }
 }
 
 // ─── Tier system prompts (agent-specific — cuts ~300-500 tokens/request vs
@@ -1776,10 +1777,11 @@ export async function POST(req: NextRequest) {
           console.log(`[TridentAI] Plan generated (${tritosPlan.planText.length} chars)`)
         }
 
-        // Build enhanced message: RAG patterns + plan + game-type requirements + user message
+        // Build enhanced message: Visual mandate + RAG patterns + plan + game-type requirements + user message
         const parts: string[] = []
+        parts.push(getVisualQualityMandate())
         if (shouldInjectPatterns(message)) {
-          parts.push(getRelevantPatterns(message, 5))
+          parts.push(getRelevantPatterns(message, 3))
         }
         if (tritosPlan.planText) {
           parts.push(formatPlanForContext(tritosPlan))
@@ -1856,8 +1858,9 @@ export async function POST(req: NextRequest) {
       }
 
       const parts: string[] = []
+      parts.push(getVisualQualityMandate())
       if (shouldInjectPatterns(message)) {
-        parts.push(getRelevantPatterns(message, 5))
+        parts.push(getRelevantPatterns(message, 3))
       }
       if (plan.planText) {
         parts.push(formatPlanForContext(plan))

@@ -59,9 +59,9 @@ export interface TritosScaleConfig {
 // afford larger outputs. Extended gets a smaller bump since it still
 // uses Groq first.
 export const TRITOS_SCALE_CONFIG: Record<TritosScale, TritosScaleConfig> = {
-  standard: { specialistMaxTokens: 3500, maxFixPasses: 0, verifyAfterFix: false, multiPersonaPlaytest: false },
-  extended: { specialistMaxTokens: 8000, maxFixPasses: 1, verifyAfterFix: true, multiPersonaPlaytest: false },
-  ultra: { specialistMaxTokens: 12000, maxFixPasses: 2, verifyAfterFix: true, multiPersonaPlaytest: true },
+  standard: { specialistMaxTokens: 5000, maxFixPasses: 0, verifyAfterFix: false, multiPersonaPlaytest: false },
+  extended: { specialistMaxTokens: 10000, maxFixPasses: 1, verifyAfterFix: true, multiPersonaPlaytest: false },
+  ultra: { specialistMaxTokens: 16000, maxFixPasses: 2, verifyAfterFix: true, multiPersonaPlaytest: true },
 }
 
 // ─── Token budget caps (enforce ≤15K worst case on Groq at 'standard' scale) ─
