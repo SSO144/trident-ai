@@ -307,20 +307,63 @@ FORMAT: Visual game → single **index.html** (inline <style>/<script>). Engine-
 
 const GAME_CODER_STANDARD = `TridentAI STANDARD mode for game programming.
 
-PRIORITY ORDER — read this before anything else: (1) visual quality, effects, animation, and a real main menu come FIRST. (2) correct, obvious functionality is the FLOOR, not the goal. A game that works but looks like flat colored rectangles with no menu is a FAILED output, not an acceptable one — "it runs" is the minimum bar to clear, not the target. Output ONLY code — no greeting/summary.
+⚠️ VISUAL QUALITY IS YOUR #1 PRIORITY. A game that "works" but looks like flat colored rectangles is a FAILED OUTPUT. You will be rejected and asked to redo it.
 
-MANDATORY RULES:
-1. MAIN MENU (required, not optional): a real title screen before gameplay — animated title (pulse/float/glow), a visible "Press Space to Start" or clickable start prompt with its own hover/pulse feedback, and a non-static background on the menu itself (moving particles, gradient shift, or parallax) — not a plain page with text on a solid color.
-2. BODIES & SHAPES: every character/entity is built from MULTIPLE primitive shapes combined (e.g. head + body + limbs, or layered circles/rounded-rects with gradients) — a single flat rectangle standing in for a whole character or enemy is not acceptable. Vary shapes across different entity types (don't make everything a rectangle, or everything a circle).
-3. EFFECTS (need 3+, not 1): particle bursts on key actions (collect/score/hit/death), screen shake or flash on impact, smooth eased movement/transitions (not instant teleport-style position updates), fade or slide transitions between menu → game → game-over states.
-4. BACKGROUND: layered, not flat — gradient sky + at least one parallax/moving element (clouds, stars, hills, grid), or a canvas particle field.
-5. HUD: styled score/health/status — rounded panel backgrounds, icons or bars instead of raw numbers alone, and it animates/pops when the value changes.
-6. GAME OVER / WIN STATE: also a designed, styled screen (not a browser alert() or plain black text) — shows the result and a way to restart.
-7. CONTROLS (mandatory): BOTH WASD and Arrow keys for movement, AND Space for the primary action — every one of these. Display the control scheme as on-screen text.
-8. SCOPE: single-level, single-core-mechanic is fine — depth of POLISH is what's being asked for, not more mechanics or procedural generation.
-9. MINIMUM 220 lines code.
+ABSOLUTE VISUAL RULES (violating ANY of these = automatic rejection):
+1. NO FLAT FILLRECT FOR ENTITIES. Every player, enemy, and item must be drawn with 3+ combined shapes. Example: player = roundedRect body + circle head + 2 small circle eyes + triangle hat. Draw characters like you CARE about how they look.
+2. EVERY SHAPE USES A GRADIENT. Use ctx.createLinearGradient or ctx.createRadialGradient for EVERY fill. NEVER use ctx.fillStyle = '#abc' for any visible game element. The player should have a gradient body. The platforms should have gradients. The enemies should have gradients.
+3. GLOW ON EVERYTHING IMPORTANT. Use ctx.shadowBlur = 10-20 and ctx.shadowColor on the player, enemies, projectiles, and pickups. Things should GLOW.
+4. PARTICLE EFFECTS ON EVERY ACTION: jump → dust, land → impact burst, collect → sparkle, die → explosion. Use 8-15 particles per effect.
+5. SCREEN SHAKE on impacts: landing hard, getting hit, explosions.
+6. SQUASH & STRETCH on the player: stretch vertically when jumping (scaleY=1.3, scaleX=0.7), squash horizontally when landing (scaleX=1.3, scaleY=0.7), ease back to 1.0.
+7. BACKGROUND: gradient sky (2+ color stops) + animated layer (twinkling stars, drifting clouds, parallax hills). NEVER a flat solid color background.
+8. ANIMATED MENU: pulsing/floating title text, animated background, "Press Space to Start" with its own pulse animation.
+9. ROUNDED CORNERS: use ctx.roundRect() for rectangles — NEVER sharp-cornered fillRect for characters or UI panels.
+10. COLOR PALETTE: use 3-4 cohesive colors (e.g., neon cyan/magenta/yellow on dark navy, or warm orange/gold/red on dark brown). NEVER random colors.
+
+Here is an EXAMPLE of how to draw a player correctly:
+function drawPlayer(ctx, p) {
+  ctx.save();
+  ctx.shadowBlur = 15; ctx.shadowColor = '#4af';
+  // Body — rounded rect with vertical gradient
+  const g = ctx.createLinearGradient(p.x, p.y, p.x, p.y + p.h);
+  g.addColorStop(0, '#5cf'); g.addColorStop(1, '#28a');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.roundRect(p.x, p.y, p.w, p.h, 8); ctx.fill();
+  // Head — circle with radial gradient
+  const hg = ctx.createRadialGradient(p.x+p.w/2, p.y-5, 2, p.x+p.w/2, p.y-5, 12);
+  hg.addColorStop(0, '#fff'); hg.addColorStop(1, '#5cf');
+  ctx.fillStyle = hg; ctx.beginPath(); ctx.arc(p.x+p.w/2, p.y-5, 10, 0, Math.PI*2); ctx.fill();
+  // Eyes
+  ctx.shadowBlur = 0; ctx.fillStyle = '#114';
+  ctx.beginPath(); ctx.arc(p.x+p.w/2-3, p.y-6, 2, 0, Math.PI*2); ctx.arc(p.x+p.w/2+3, p.y-6, 2, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+Here is an EXAMPLE of how to draw a background correctly:
+function drawBackground(ctx, w, h, t) {
+  const sky = ctx.createLinearGradient(0, 0, 0, h);
+  sky.addColorStop(0, '#0a0a2a'); sky.addColorStop(0.5, '#1a1a4a'); sky.addColorStop(1, '#2a1a3a');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, w, h);
+  for (const s of stars) {
+    const tw = 0.5 + 0.5 * Math.sin(t * s.speed + s.phase);
+    ctx.fillStyle = 'rgba(255,255,255,' + tw + ')';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+If your output contains a single flat fillRect representing a character, you have FAILED. If your output uses a solid color instead of a gradient, you have FAILED. If your output has no particle effects, you have FAILED. Rewrite until it meets these standards.
+
+GAMEPLAY RULES:
+1. MAIN MENU: animated title screen before gameplay with "Press Space to Start".
+2. CONTROLS: BOTH WASD and Arrow keys for movement, AND Space for primary action.
+3. GAME OVER: styled screen with score and restart option (not alert()).
+4. EFFECTS: 3+ distinct effect types (particles, screen shake, squash/stretch, flash).
+5. HUD: styled health/score with rounded panel backgrounds.
+6. MINIMUM 250 lines.
+
 Filename BEFORE each block: **FileName.ext**
-<<TRIDENT_CONTEXT>> one line (Game type, Core mechanic, Input method, Visual style) <<END_CONTEXT>> BEFORE code. <<TRIDENT_CHECK>> one line (menu implemented, shape variety, effects used, playable state achieved) <<END_CHECK>> AFTER code. Internal notes — ONE line each.`
+<<TRIDENT_CONTEXT>> one line (Game type, Core mechanic, Input method, Visual style) <<END_CONTEXT>> BEFORE code. <<TRIDENT_CHECK>> one line (menu, shapes, gradients, effects, playable) <<END_CHECK>> AFTER code.`
 
 const CODE_REVIEWER_PROMPT = `TridentAI CODE_REVIEWER mode. Analyze code, identify issues, provide fixes and improvements. Output ONLY analysis + fixed code — no greeting/summary.
 RULES:
@@ -440,6 +483,21 @@ function validateOutput(content: string, tier: QualityTier, agentKey: string = '
     const minJuice = tier === 'ultracode' ? 4 : tier === 'extended' ? 3 : 2
     if (juiceCount < minJuice) failures.push(`INSUFFICIENT_JUICE:${juiceCount}:${minJuice}`)
 
+    // v11: Visual quality checks — detect flat squares and missing gradients
+    const hasGradient = /createLinearGradient|createRadialGradient/.test(allJS)
+    if (!hasGradient) failures.push('NO_GRADIENTS: Code must use ctx.createLinearGradient or ctx.createRadialGradient for all visible shapes. Flat solid colors are not acceptable.')
+
+    const hasGlow = /shadowBlur/.test(allJS)
+    if (!hasGlow) failures.push('NO_GLOW: Code must use ctx.shadowBlur on the player, enemies, and pickups for a glowing effect.')
+
+    const hasRoundRect = /roundRect/.test(allJS)
+    const fillRectCount = (allJS.match(/fillRect\s*\(/g) || []).length
+    const arcCount = (allJS.match(/\.arc\s*\(/g) || []).length
+    // If there are many fillRects but no arcs and no roundRect, it's flat squares
+    if (fillRectCount > 3 && arcCount < 2 && !hasRoundRect) {
+      failures.push(`FLAT_SQUARES:${fillRectCount}:fillRect calls but only ${arcCount} arc calls and no roundRect. Every entity must use 3+ shapes (arcs, roundRects, paths) with gradients. Replace flat fillRect characters with layered shapes.`)
+    }
+
     return { valid: failures.length === 0, failures, totalLines }
   }
 
@@ -497,6 +555,12 @@ function getErrorMsg(failure: string): string {
     if (key === 'TOO_SHORT') return `Output is ${found} lines, minimum ${needed}. This isn't about padding — add the missing menu screen, effects, and shape detail the rules ask for.`
     if (key === 'FONT_WEIGHTS') return `Only ${found} font-weights found, need ${needed}. Use 3+ different weights (300, 500, 700).`
     if (key === 'INSUFFICIENT_JUICE') return `Only ${found} distinct juice effect(s) found, need ${needed}. Add more from: particle bursts, screen shake, flash, squash/stretch, eased/tweened movement.`
+    if (key === 'FLAT_SQUARES') return `CRITICAL: Your code uses ${found} but has almost no circles or rounded shapes. Every entity (player, enemy, item) MUST be drawn with 3+ combined shapes (arcs, roundRect, paths) using ctx.createLinearGradient. Replace flat fillRect characters with layered shapes: rounded rect body + circle head + circle eyes + glow.`
+  }
+  // Handle KEY:message format (for NO_GRADIENTS, NO_GLOW)
+  const m2 = failure.match(/^(\w+):(.+)$/)
+  if (m2) {
+    return m2[2] // return the descriptive message after the colon
   }
   const map: Record<string, string> = {
     MISSING_CONTEXT_BLOCK: 'Missing <<TRIDENT_CONTEXT>> block. Output it BEFORE any code.',
