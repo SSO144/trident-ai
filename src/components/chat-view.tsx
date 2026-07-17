@@ -851,6 +851,12 @@ function ChatMessage({ message, onFollowUp, onSwitchModel, onRegenerate }: { mes
             <pre className="text-xs text-foreground/70 whitespace-pre-wrap bg-muted p-3 rounded-lg border border-border max-h-96 overflow-auto">{msgContent}</pre>
           ) : (
             <div className="prose-claude max-w-none">
+              {message.searchUsed && (
+                <div className="flex items-center gap-1.5 mb-2 text-[11px] text-muted-foreground">
+                  <Globe className="w-3 h-3 shrink-0" />
+                  <span>Searched the web{message.searchEngine ? ` via ${message.searchEngine}` : ''}</span>
+                </div>
+              )}
               {msgThinking && <ThinkingBlock thinking={msgThinking} />}
               <ReactMarkdown
                 components={{
@@ -1155,15 +1161,15 @@ function ConversationListItem({
 
   return (
     <div
-      className={`group w-full relative flex items-center rounded-md text-xs transition-colors ${
+      className={`group w-full flex items-center gap-2 rounded-md text-xs transition-colors overflow-hidden ${
         active ? 'bg-accent text-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground'
       }`}
     >
-      <button onClick={onSelect} className="w-full flex items-center gap-2 px-3 py-2 pr-[52px] text-left min-w-0">
+      <button onClick={onSelect} className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 text-left overflow-hidden">
         <MessageSquare className="w-3 h-3 shrink-0" />
-        <span className="truncate block min-w-0">{conversation.title}</span>
+        <span className="truncate">{conversation.title}</span>
       </button>
-      <div className="absolute right-0 top-0 bottom-0 hidden group-hover:flex items-center gap-0.5 pr-1 pl-3 bg-gradient-to-l from-accent from-50% to-transparent">
+      <div className="hidden group-hover:flex items-center gap-0.5 pr-1.5 shrink-0">
         <button
           onClick={(e) => { e.stopPropagation(); startRename() }}
           className="p-1 rounded hover:bg-background/60 text-muted-foreground hover:text-foreground"
@@ -1650,6 +1656,8 @@ export function ChatView() {
         agent: result.agent,
         timestamp: Date.now(),
         tritosMode: !!result.tritosMode,
+        searchUsed: !!result.searchUsed,
+        searchEngine: result.searchEngine,
       })
       addTokens(result.tokensUsed || 0)
     } catch (err) {

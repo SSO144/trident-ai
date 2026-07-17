@@ -403,7 +403,88 @@ function buildSystemPrompt(tier: QualityTier, agentKey: string): string {
   } else if (tier === 'ultracode') {
     base += `\n\nULTRA TIER — the highest bar, nothing placeholder-feeling anywhere: rich reactive feedback on every interaction, a complete menu → play → win/lose loop with all states styled (not just gameplay), layered visuals (parallax background/particles + detailed foreground), and generous polish on transitions between states.${agentKey === 'game_coder' ? ' For games specifically: 5+ distinct juice effects, animated menu AND pause AND game-over screens with transitions between all of them, a persistent particle/ambient background effect during gameplay (not just on actions), and combo/chain feedback if the mechanic supports it (streak counters, escalating visual response).' : ''}`
   }
+  // Reasoning protocol — instructs the model to emit <think>...</think> before
+  // the answer so the client can show a collapsible "Thinking" section.
+  base += `\n\nREASONING: Before generating your response, briefly think through your approach inside <think>...</think> tags. After </think>, give your complete answer as normal.`
   return base
+}
+
+// ─── Web search helpers ─────────────────────────────────────────────────────
+
+/**
+ * Heuristic: does this message need fresh web data to answer well?
+ * Catches current-events, scores/results, year-specific facts, news, prices.
+ */
+function needsWebSearch(message: string): boolean {
+  const m = message.toLowerCase()
+  if (/\b(today|tonight|right now|current(ly)?|latest|recent|live|ongoing|happening now)\b/.test(m)) return true
+  if (/\b(who (won|is winning|won the|won last)|who is (the )?(current|new|latest))\b/.test(m)) return true
+  if (/\b(what('s| is) the (score|result|winner|champion|record|standing))\b/.test(m)) return true
+  if (/\b(news|headline|announcement|just (released|announced|dropped|launched))\b/.test(m)) return true
+  if (/\b202[4-9]\b/.test(m)) return true
+  if (/\b(search (for|the web)?|look up|google|check online|find out)\b/.test(m)) return true
+  if (/\b(price of|cost of|how much (is|does|did)|available now|in stock)\b/.test(m)) return true
+  return false
+}
+
+/**
+ * Perform a web search and return formatted results as a string, or null on failure.
+ * Prefers SERPER_API_KEY (Google results) > BRAVE_SEARCH_API_KEY > DuckDuckGo instant answers.
+ */
+async function performWebSearch(query: string): Promise<{ results: string; engine: string } | null> {
+  try {
+    const serperKey = process.env.SERPER_API_KEY
+    if (serperKey) {
+      const res = await fetch('https://google.serper.dev/search', {
+        method: 'POST',
+        headers: { 'X-API-KEY': serperKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q: query, num: 6 }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        const items: string[] = []
+        if (data.answerBox?.answer) items.push(`Answer: ${data.answerBox.answer}`)
+        else if (data.answerBox?.snippet) items.push(`Answer: ${data.answerBox.snippet}`)
+        for (const r of (data.organic || []).slice(0, 5)) {
+          items.push(`• ${r.title}\n  ${r.snippet}\n  ${r.link}`)
+        }
+        if (items.length) return { results: items.join('\n\n'), engine: 'Google (Serper)' }
+      }
+    }
+
+    const braveKey = process.env.BRAVE_SEARCH_API_KEY
+    if (braveKey) {
+      const res = await fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=5`, {
+        headers: { Accept: 'application/json', 'Accept-Encoding': 'gzip', 'X-Subscription-Token': braveKey },
+      })
+      if (res.ok) {
+        const data = await res.json()
+        const items = (data.web?.results || []).slice(0, 5).map((r: { title: string; description: string; url: string }) =>
+          `• ${r.title}\n  ${r.description}\n  ${r.url}`)
+        if (items.length) return { results: items.join('\n\n'), engine: 'Brave Search' }
+      }
+    }
+
+    // DuckDuckGo instant answers — no key required, covers many factual queries
+    const ddgRes = await fetch(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
+      { headers: { 'User-Agent': 'TridentAI/1.0' } },
+    )
+    if (ddgRes.ok) {
+      const ddg = await ddgRes.json()
+      const parts: string[] = []
+      if (ddg.AbstractText) parts.push(`${ddg.Heading}: ${ddg.AbstractText} (${ddg.AbstractURL})`)
+      for (const rel of (ddg.RelatedTopics || []).slice(0, 5)) {
+        if (rel.Text && rel.FirstURL) parts.push(`• ${rel.Text}\n  ${rel.FirstURL}`)
+      }
+      if (parts.length) return { results: parts.join('\n\n'), engine: 'DuckDuckGo' }
+    }
+
+    return null
+  } catch (e) {
+    console.warn('[TridentAI] web search failed:', e)
+    return null
+  }
 }
 
 // ─── Validation Engine ──────────────────────────────────────────────────────
@@ -1815,6 +1896,21 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // ─── Web search (before model routing) ────────────────────────────────
+    // Run a quick web search when the message asks about current events,
+    // scores, news, prices, or recent facts so the LLM has up-to-date data.
+    let webSearchContext = ''
+    let webSearchEngine = ''
+    if (needsWebSearch(message)) {
+      console.log('[TridentAI] web search triggered for:', message.slice(0, 80))
+      const searchResult = await performWebSearch(message)
+      if (searchResult) {
+        webSearchContext = `\n\n[WEB SEARCH RESULTS — ${searchResult.engine}]\n${searchResult.results}\n[END WEB SEARCH RESULTS]\nUse the above search results to answer accurately and cite the source where relevant.`
+        webSearchEngine = searchResult.engine
+        console.log(`[TridentAI] web search OK (${searchResult.engine}), ${searchResult.results.length} chars`)
+      }
+    }
+
     // ─── Model track resolution ────────────────────────────────────────────
     // Normal and Tritos are separate top-level models now, not points on one
     // thinking-level slider. Clients updated to the new UI send `model`
@@ -1864,8 +1960,10 @@ export async function POST(req: NextRequest) {
         if (gameRequirements) {
           parts.push(`\n${gameRequirements}`)
         }
-        parts.push(`\n[USER REQUEST]\n${tritosUpgrade.message}`)
+        parts.push(`\n[USER REQUEST]\n${tritosUpgrade.message}${webSearchContext}`)
         enhancedTritosMsg = parts.join('\n')
+      } else if (webSearchContext) {
+        enhancedTritosMsg += webSearchContext
       }
 
       const tritosResult = await runChatTritos(
@@ -1888,6 +1986,8 @@ export async function POST(req: NextRequest) {
         model: 'tritos',
         scale: resolvedScale,
         isFollowUp: followUpCheck.isFollowUp,
+        searchUsed: !!webSearchEngine,
+        searchEngine: webSearchEngine || undefined,
       })
     }
 
@@ -1943,8 +2043,10 @@ export async function POST(req: NextRequest) {
       if (gameRequirements) {
         parts.push(`\n${gameRequirements}`)
       }
-      parts.push(`\n[USER REQUEST]\n${upgrade.message}`)
+      parts.push(`\n[USER REQUEST]\n${upgrade.message}${webSearchContext}`)
       enhancedNormalMsg = parts.join('\n')
+    } else if (webSearchContext) {
+      enhancedNormalMsg += webSearchContext
     }
 
     const result = await runChat(
@@ -1970,6 +2072,8 @@ export async function POST(req: NextRequest) {
       tritosMode: false,
       model: 'normal',
       isFollowUp: followUpCheck.isFollowUp,
+      searchUsed: !!webSearchEngine,
+      searchEngine: webSearchEngine || undefined,
     })
   } catch (e: unknown) {
     // ModelUnavailableError: instead of a hard failure, offer the user the

@@ -75,6 +75,8 @@ export interface ChatResult {
   promptUpgradeReason?: string
   simplePath?: boolean
   tritosMode?: boolean
+  searchUsed?: boolean
+  searchEngine?: string
   model?: 'normal' | 'tritos'
   scale?: TritosScale
   // Present instead of the fields above when Groq is fully rate-limited and

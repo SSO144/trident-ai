@@ -9,6 +9,8 @@ export interface Message {
   agent?: string
   timestamp: number
   tritosMode?: boolean
+  searchUsed?: boolean
+  searchEngine?: string
   // Present when Groq was fully rate-limited and OpenRouter is available as
   // a backup — renders a "switch backend?" prompt instead of normal content.
   needsModelSwitch?: boolean
