@@ -32,7 +32,7 @@ import { getOrCreateUser } from '@/lib/auth-helpers'
 //   GROQ_SERVER_1_KEY ... GROQ_SERVER_10_KEY   (one per load-balanced server)
 // At minimum, set GROQ_SERVER_1_KEY — any slots left unset are skipped.
 
-export const maxDuration = 60
+export const maxDuration = 300
 
 const GROQ_API = 'https://api.groq.com/openai/v1/chat/completions'
 // llama-3.1-8b-instant and llama-3.3-70b-versatile are deprecated by Groq
@@ -1797,9 +1797,20 @@ export async function POST(req: NextRequest) {
             })
           }
         }
-        // If the simple path failed, fall through to the full pipeline.
+        // If the simple path failed, in draft mode return a friendly fallback
+        // instead of falling through to the game-generation pipeline.
+        const isDraftMode = !model && (thinkingLevel ?? 0) === 0 || model === 'normal' && (thinkingLevel ?? 0) === 0
+        if (isDraftMode) {
+          console.warn(`[TridentAI] simple path failed (${simpleRes.status}) in draft mode, using inline fallback`)
+          return NextResponse.json({ content: "Hey! I'm TridentAI. What are you building today?", agent: 'simple', tokensUsed: 20, backend: 'groq', simplePath: true, tritosMode: false, model: 'normal' })
+        }
         console.warn(`[TridentAI] simple path failed (${simpleRes.status}), falling through to full pipeline`)
       } catch (simpleErr) {
+        const isDraftModeErr = !model && (thinkingLevel ?? 0) === 0 || model === 'normal' && (thinkingLevel ?? 0) === 0
+        if (isDraftModeErr) {
+          console.warn('[TridentAI] simple path error in draft mode, using inline fallback:', simpleErr)
+          return NextResponse.json({ content: "Hey! I'm TridentAI. What are you building today?", agent: 'simple', tokensUsed: 20, backend: 'groq', simplePath: true, tritosMode: false, model: 'normal' })
+        }
         console.warn('[TridentAI] simple path error, falling through to full pipeline:', simpleErr)
       }
     }

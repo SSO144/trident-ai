@@ -52,9 +52,52 @@ import {
   Trash2,
   X as XIcon,
   RotateCcw,
+  ChevronDown,
+  Globe,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import JSZip from 'jszip'
+
+// ─── Thinking block extraction ────────────────────────────────────────────
+// Captures <think>...</think> blocks emitted by reasoning models and shows
+// them as a collapsible "Thinking" section, like Claude's extended thinking UI.
+function parseThinking(raw: string): { thinking: string; content: string } {
+  const thinkParts: string[] = []
+  const cleaned = raw.replace(/<think>([\s\S]*?)<\/think>/gi, (_: string, block: string) => {
+    thinkParts.push(block.trim())
+    return ''
+  })
+  return {
+    thinking: thinkParts.join('\n\n').trim(),
+    content: cleaned
+      .replace(/<\|channel\|>[\s\S]*?<\|message\|>/g, '')
+      .replace(/<\|start\|>|<\|end\|>/g, '')
+      .trim(),
+  }
+}
+
+function ThinkingBlock({ thinking }: { thinking: string }) {
+  const [open, setOpen] = useState(false)
+  if (!thinking) return null
+  return (
+    <div className="mb-2 rounded-lg border border-border/60 bg-muted/30 overflow-hidden">
+      <button
+        onClick={() => setOpen(!open)}
+        className="w-full flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors text-left"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-primary/60 shrink-0 animate-pulse" />
+        <span className="font-medium">Thinking</span>
+        <ChevronDown className={`w-3 h-3 ml-auto transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+      {open && (
+        <div className="px-3 pb-3 pt-1 text-[11px] text-muted-foreground/80 whitespace-pre-wrap font-mono leading-relaxed max-h-64 overflow-y-auto border-t border-border/40">
+          {thinking}
+        </div>
+      )}
+    </div>
+  )
+}
+
 
 // ─── File extraction from markdown ───────────────────────────────────────────
 
@@ -726,7 +769,8 @@ function ChatMessage({ message, onFollowUp, onSwitchModel, onRegenerate }: { mes
   const [previewFile, setPreviewFile] = useState<ExtractedFile | null>(null)
   const [previewOpen, setPreviewOpen] = useState(false)
 
-  const files = useMemo(() => !isUser ? extractFiles(message.content) : [], [message.content, isUser])
+  const { thinking: msgThinking, content: msgContent } = useMemo(() => !isUser ? parseThinking(message.content) : { thinking: '', content: message.content }, [message.content, isUser])
+  const files = useMemo(() => !isUser ? extractFiles(msgContent) : [], [msgContent, isUser])
   // If we have files but NONE of them are previewable in-browser, show a
   // "Generate Web Preview" button so the user can ask the AI to also produce
   // an HTML version they can actually see.
@@ -804,9 +848,10 @@ function ChatMessage({ message, onFollowUp, onSwitchModel, onRegenerate }: { mes
           {isUser ? (
             <p className="text-sm text-foreground whitespace-pre-wrap leading-relaxed">{message.content}</p>
           ) : showRaw ? (
-            <pre className="text-xs text-foreground/70 whitespace-pre-wrap bg-muted p-3 rounded-lg border border-border max-h-96 overflow-auto">{message.content}</pre>
+            <pre className="text-xs text-foreground/70 whitespace-pre-wrap bg-muted p-3 rounded-lg border border-border max-h-96 overflow-auto">{msgContent}</pre>
           ) : (
             <div className="prose-claude max-w-none">
+              {msgThinking && <ThinkingBlock thinking={msgThinking} />}
               <ReactMarkdown
                 components={{
                   pre: ({ children }) => <pre>{children}</pre>,
@@ -820,7 +865,7 @@ function ChatMessage({ message, onFollowUp, onSwitchModel, onRegenerate }: { mes
                   },
                 }}
               >
-                {message.content}
+                {msgContent}
               </ReactMarkdown>
             </div>
           )}
@@ -858,6 +903,18 @@ function ChatMessage({ message, onFollowUp, onSwitchModel, onRegenerate }: { mes
                 ))}
               </div>
             )}
+
+              {files.some(f => f.truncated) && onFollowUp && (
+                <div className="mt-2 flex items-center gap-2 px-3 py-2 rounded-lg border border-amber-400/40 bg-amber-50/10">
+                  <span className="text-xs text-amber-600 font-medium">Single prompt limit reached.</span>
+                  <button
+                    onClick={() => onFollowUp('continue')}
+                    className="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-600 text-white text-xs font-medium transition-colors"
+                  >
+                    Continue?
+                  </button>
+                </div>
+              )}
             <div className="flex items-center gap-1">
               <button onClick={handleCopy} className="text-muted-foreground hover:text-foreground transition-colors p-1" title="Copy">
                 {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
@@ -1098,15 +1155,15 @@ function ConversationListItem({
 
   return (
     <div
-      className={`group w-full flex items-center gap-2 rounded-md text-xs transition-colors ${
+      className={`group w-full relative flex items-center rounded-md text-xs transition-colors ${
         active ? 'bg-accent text-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground'
       }`}
     >
-      <button onClick={onSelect} className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 text-left">
+      <button onClick={onSelect} className="w-full flex items-center gap-2 px-3 py-2 pr-[52px] text-left min-w-0">
         <MessageSquare className="w-3 h-3 shrink-0" />
-        <span className="truncate">{conversation.title}</span>
+        <span className="truncate block min-w-0">{conversation.title}</span>
       </button>
-      <div className="hidden group-hover:flex items-center gap-0.5 pr-1.5 shrink-0">
+      <div className="absolute right-0 top-0 bottom-0 hidden group-hover:flex items-center gap-0.5 pr-1 pl-3 bg-gradient-to-l from-accent from-50% to-transparent">
         <button
           onClick={(e) => { e.stopPropagation(); startRename() }}
           className="p-1 rounded hover:bg-background/60 text-muted-foreground hover:text-foreground"
@@ -1222,6 +1279,7 @@ function ModelScalePicker({ compact = false }: { compact?: boolean }) {
             <Image src="/trident-logo.png" alt="" width={14} height={14} quality={100} className="w-3.5 h-3.5 object-contain" />
           )}
           <span className="font-medium">{isTritos ? 'Tritos' : 'Normal'}</span>
+          <ChevronDown className="w-2.5 h-2.5 opacity-50" />
         </button>
         <div className="flex items-center gap-0.5">
           {(isTritos ? TRITOS_SCALES : NORMAL_SCALES).map((s) => {
@@ -1775,7 +1833,9 @@ export function ChatView() {
                   />
                   {/* Bottom bar inside input: model picker + send button */}
                   <div className="absolute bottom-0 left-0 right-0 flex items-center justify-between px-3 py-2.5">
-                    <ModelScalePicker compact />
+                    <div className="flex items-center gap-1.5">
+                      <ModelScalePicker compact />
+                    </div>
                     <Button
                       type="submit"
                       size="icon"
