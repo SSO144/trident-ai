@@ -11,11 +11,15 @@
 // This is why Devin and Cursor Composer plan before coding — it reduces
 // logic errors by 30-50%.
 
-import { callOpenRouter, isOpenRouterConfigured } from './openrouter'
+import { callOpenRouter, isOpenRouterConfigured, OPENROUTER_REVIEWER_MODEL } from './openrouter'
 import { detectGameType, getGameTypeRequirements } from './game-prompts'
 import { getRelevantPatterns, shouldInjectPatterns } from './rag-library'
 
-const PLANNER_MODEL = process.env.TRIDENT_PLANNER_MODEL || process.env.OPENROUTER_REVIEWER_MODEL || 'openai/gpt-oss-120b:free'
+// NOTE: don't hardcode a `:free` slug literal here — free models get
+// retired by OpenRouter periodically. OPENROUTER_REVIEWER_MODEL already
+// resolves to a live default and callOpenRouter() auto-fails-over through
+// FREE_MODEL_CHAIN if it turns out to be dead. See openrouter.ts.
+const PLANNER_MODEL = process.env.TRIDENT_PLANNER_MODEL || OPENROUTER_REVIEWER_MODEL
 
 const PLANNER_SYSTEM = `You are a game architecture planner. Given a game request, you produce a CONCISE technical plan that the coder will follow.
 

@@ -23,24 +23,23 @@
 // ENV VARS:
 //   GROQ_SERVER_1_KEY ... GROQ_SERVER_10_KEY   (Groq keys, existing)
 //   OPENROUTER_API_KEY                          (OpenRouter key, required for Extended+Ultra)
-//   TRIDENT_ULTRA_MODEL                         (optional override, default: deepseek-chat-v3:free)
-//   TRIDENT_SPECIALIST_FALLBACK_MODEL           (optional override, default: deepseek-chat-v3:free)
+//   TRIDENT_ULTRA_MODEL                         (optional override, default: see openrouter.ts FREE_MODEL_CHAIN)
+//   TRIDENT_SPECIALIST_FALLBACK_MODEL           (optional override, default: see openrouter.ts FREE_MODEL_CHAIN)
 
 import { callOpenRouter, isOpenRouterConfigured, OPENROUTER_FALLBACK_MODEL } from './openrouter'
 
 const GROQ_API = 'https://api.groq.com/openai/v1/chat/completions'
 const GROQ_SPECIALIST_MODEL = 'openai/gpt-oss-120b'
 
-// Ultra-tier specialist model — DeepSeek V3 (non-reasoning, GPT-4.5-class).
-// Fast and reliable. R1 was tried but its reasoning tokens eat the output
-// budget, causing truncated code. R1 is still used as the REVIEWER (short
-// output, reasoning helps spot bugs). Override with TRIDENT_ULTRA_MODEL if
-// you want to experiment with R1 or other models.
+// Ultra-tier specialist model — defaults to whatever OPENROUTER_FALLBACK_MODEL
+// resolves to (see openrouter.ts's FREE_MODEL_CHAIN), which callOpenRouter()
+// automatically fails over through if a given free slug gets retired by
+// OpenRouter (this is what broke Extended/Ultra before — see openrouter.ts).
+// Override with TRIDENT_ULTRA_MODEL to pin a specific model instead.
 export const ULTRA_SPECIALIST_MODEL =
-  process.env.TRIDENT_ULTRA_MODEL || 'openai/gpt-oss-120b:free'
+  process.env.TRIDENT_ULTRA_MODEL || OPENROUTER_FALLBACK_MODEL
 
 // Fallback model for non-Ultra tiers when Groq is rate-limited.
-// DeepSeek V3 is GPT-4.5-class on code, free on OpenRouter.
 export const SPECIALIST_FALLBACK_MODEL =
   process.env.TRIDENT_SPECIALIST_FALLBACK_MODEL || OPENROUTER_FALLBACK_MODEL
 

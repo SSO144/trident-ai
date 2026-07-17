@@ -28,7 +28,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import Image from 'next/image'
-import { useAppStore, AGENTS, GROQ_AGENTS, Message, formatTokens, NormalScale, TritosScale, getNormalScaleLabel, getTritosScaleLabel } from '@/lib/store'
+import { useAppStore, AGENTS, GROQ_AGENTS, Message, Conversation, formatTokens, NormalScale, TritosScale, getNormalScaleLabel, getTritosScaleLabel } from '@/lib/store'
 import { sendChatGroq, sendChatOllama, getGroqKey, setGroqKey, getOllamaUrl, setOllamaUrl, GROQ_SERVERS, getActiveServer, setActiveServer, type GroqServer, type QueueUpdate, leaveQueue } from '@/lib/ollama'
 import { UserMenu } from '@/components/user-menu'
 import {
@@ -48,6 +48,10 @@ import {
   Sparkles,
   Play,
   CreditCard,
+  Pencil,
+  Trash2,
+  X as XIcon,
+  RotateCcw,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import JSZip from 'jszip'
@@ -713,7 +717,7 @@ function isWebPreviewable(file: ExtractedFile): boolean {
   )
 }
 
-function ChatMessage({ message, onFollowUp, onSwitchModel }: { message: Message; onFollowUp?: (prompt: string) => void; onSwitchModel?: (originalText: string) => void }) {
+function ChatMessage({ message, onFollowUp, onSwitchModel, onRegenerate }: { message: Message; onFollowUp?: (prompt: string) => void; onSwitchModel?: (originalText: string) => void; onRegenerate?: () => void }) {
   const isUser = message.role === 'user'
   const isTritosMessage = !!message.tritosMode
   const agentInfo = message.agent ? (GROQ_AGENTS.find((a) => a.key === message.agent) || AGENTS.find((a) => a.key === message.agent)) : null
@@ -861,6 +865,11 @@ function ChatMessage({ message, onFollowUp, onSwitchModel }: { message: Message;
               <button onClick={() => setShowRaw(!showRaw)} className="text-muted-foreground hover:text-foreground transition-colors p-1" title={showRaw ? 'Formatted' : 'Raw'}>
                 {showRaw ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
               </button>
+              {onRegenerate && (
+                <button onClick={onRegenerate} className="text-muted-foreground hover:text-foreground transition-colors p-1" title="Regenerate response">
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              )}
               {files.length > 0 && (
                 <button onClick={() => downloadFilesAsZip(files)} className="text-muted-foreground hover:text-foreground transition-colors p-1 flex items-center gap-1" title="Download all files">
                   <Download className="w-3 h-3" />
@@ -1010,6 +1019,113 @@ function ConnectionSettings({ compact = false }: { compact?: boolean }) {
   )
 }
 
+// ─── Conversation list item (rename + delete) ────────────────────────────────
+
+function ConversationListItem({
+  conversation,
+  active,
+  onSelect,
+}: {
+  conversation: Conversation
+  active: boolean
+  onSelect: () => void
+}) {
+  const { renameConversation, deleteConversation } = useAppStore()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(conversation.title)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (editing) {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+    }
+  }, [editing])
+
+  const startRename = () => {
+    setDraft(conversation.title)
+    setEditing(true)
+  }
+
+  const commitRename = () => {
+    const trimmed = draft.trim()
+    if (trimmed && trimmed !== conversation.title) {
+      renameConversation(conversation.id, trimmed)
+    }
+    setEditing(false)
+  }
+
+  if (editing) {
+    return (
+      <div className="flex items-center gap-1 px-2 py-1">
+        <input
+          ref={inputRef}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') { e.preventDefault(); commitRename() }
+            if (e.key === 'Escape') { e.preventDefault(); setEditing(false) }
+          }}
+          onBlur={commitRename}
+          maxLength={80}
+          className="flex-1 min-w-0 text-xs bg-muted border border-primary/40 rounded-md px-2 py-1.5 text-foreground focus:outline-none"
+        />
+      </div>
+    )
+  }
+
+  if (confirmingDelete) {
+    return (
+      <div className="flex items-center gap-1.5 px-3 py-2 rounded-md text-xs bg-destructive/10 border border-destructive/30">
+        <span className="flex-1 min-w-0 truncate text-destructive-foreground/90">Delete "{conversation.title}"?</span>
+        <button
+          onClick={() => { deleteConversation(conversation.id); setConfirmingDelete(false) }}
+          className="shrink-0 text-[10px] font-medium px-2 py-1 rounded bg-destructive text-destructive-foreground hover:opacity-90"
+        >
+          Delete
+        </button>
+        <button
+          onClick={() => setConfirmingDelete(false)}
+          className="shrink-0 p-1 text-muted-foreground hover:text-foreground"
+          title="Cancel"
+        >
+          <XIcon className="w-3 h-3" />
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className={`group w-full flex items-center gap-2 rounded-md text-xs transition-colors ${
+        active ? 'bg-accent text-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+      }`}
+    >
+      <button onClick={onSelect} className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 text-left">
+        <MessageSquare className="w-3 h-3 shrink-0" />
+        <span className="truncate">{conversation.title}</span>
+      </button>
+      <div className="hidden group-hover:flex items-center gap-0.5 pr-1.5 shrink-0">
+        <button
+          onClick={(e) => { e.stopPropagation(); startRename() }}
+          className="p-1 rounded hover:bg-background/60 text-muted-foreground hover:text-foreground"
+          title="Rename"
+        >
+          <Pencil className="w-3 h-3" />
+        </button>
+        <button
+          onClick={(e) => { e.stopPropagation(); setConfirmingDelete(true) }}
+          className="p-1 rounded hover:bg-background/60 text-muted-foreground hover:text-destructive"
+          title="Delete"
+        >
+          <Trash2 className="w-3 h-3" />
+        </button>
+      </div>
+    </div>
+  )
+}
+
 // ─── Sidebar content ─────────────────────────────────────────────────────────
 
 function SidebarContent({ onClose }: { onClose?: () => void }) {
@@ -1026,8 +1142,8 @@ function SidebarContent({ onClose }: { onClose?: () => void }) {
   const pct = tokenLimit > 0 ? Math.min((tokensUsed / tokenLimit) * 100, 100) : 0
 
   return (
-    <div className="flex flex-col h-full">
-      <div className="p-4">
+    <div className="flex flex-col h-full min-h-0">
+      <div className="p-4 shrink-0">
         <Button
           variant="outline"
           className="w-full justify-start gap-2 border-border text-xs hover:bg-accent hover:text-foreground bg-card"
@@ -1037,26 +1153,20 @@ function SidebarContent({ onClose }: { onClose?: () => void }) {
         </Button>
       </div>
 
-      <ScrollArea className="flex-1 px-2">
-        <div className="space-y-0.5">
+      <ScrollArea className="flex-1 min-h-0 px-2">
+        <div className="space-y-0.5 pb-2">
           {conversations.map((c) => (
-            <button
+            <ConversationListItem
               key={c.id}
-              onClick={() => { setActiveConversation(c.id); onClose?.() }}
-              className={`w-full text-left px-3 py-2 rounded-md text-xs flex items-center gap-2 transition-colors ${
-                c.id === activeConversationId
-                  ? 'bg-accent text-foreground'
-                  : 'text-muted-foreground hover:bg-accent hover:text-foreground'
-              }`}
-            >
-              <MessageSquare className="w-3 h-3 shrink-0" />
-              <span className="truncate">{c.title}</span>
-            </button>
+              conversation={c}
+              active={c.id === activeConversationId}
+              onSelect={() => { setActiveConversation(c.id); onClose?.() }}
+            />
           ))}
         </div>
       </ScrollArea>
 
-      <div className="p-4 border-t border-border space-y-3">
+      <div className="p-4 border-t border-border space-y-3 shrink-0">
         <div>
           <div className="flex justify-between text-[11px] mb-1.5">
             <span className="text-muted-foreground">Tokens</span>
@@ -1351,6 +1461,7 @@ export function ChatView() {
     activeConversationId,
     addMessage,
     createConversation,
+    truncateMessagesFrom,
     isGenerating,
     setIsGenerating,
     activeAgent,
@@ -1390,7 +1501,7 @@ export function ChatView() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages.length, isGenerating])
 
-  const handleSubmit = async (eOrText?: FormEvent | string, retryOpts?: { forceOpenRouterSpecialist?: boolean }) => {
+  const handleSubmit = async (eOrText?: FormEvent | string, retryOpts?: { forceOpenRouterSpecialist?: boolean; isRegenerate?: boolean }) => {
     // This handler accepts either a FormEvent (from the form's onSubmit) or
     // a plain string (from a follow-up button like "Generate Web Preview").
     // That way ChatMessage children can trigger a new turn with a specific
@@ -1404,9 +1515,9 @@ export function ChatView() {
     let convId = activeConversationId
     if (!convId) convId = createConversation()
 
-    // Retries (after a "switch backend?" prompt) resend the same user turn —
-    // don't add a duplicate user message bubble for those.
-    if (!retryOpts?.forceOpenRouterSpecialist) {
+    // Retries (after a "switch backend?" prompt) and regenerations resend
+    // the same user turn — don't add a duplicate user message bubble for those.
+    if (!retryOpts?.forceOpenRouterSpecialist && !retryOpts?.isRegenerate) {
       const userMsg: Message = {
         id: `msg-${Date.now()}`,
         role: 'user',
@@ -1511,6 +1622,19 @@ export function ChatView() {
   // instead of Groq — triggered by the "Switch backend?" button.
   const handleSwitchModel = (originalText: string) => {
     handleSubmit(originalText, { forceOpenRouterSpecialist: true })
+  }
+
+  // Regenerate: drop the given assistant message (and anything after it —
+  // there normally isn't anything, since this only shows on the last
+  // message), then resend the user turn that produced it.
+  const handleRegenerate = (assistantMsgId: string) => {
+    if (!activeConversationId || isGenerating) return
+    const idx = messages.findIndex((m) => m.id === assistantMsgId)
+    if (idx <= 0) return
+    const precedingUserMsg = [...messages.slice(0, idx)].reverse().find((m) => m.role === 'user')
+    if (!precedingUserMsg) return
+    truncateMessagesFrom(activeConversationId, assistantMsgId)
+    handleSubmit(precedingUserMsg.content, { isRegenerate: true })
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1696,9 +1820,18 @@ export function ChatView() {
             <div className="flex-1 overflow-y-auto custom-scrollbar">
               <div className="max-w-3xl mx-auto py-6 px-4 space-y-1 min-h-full flex flex-col justify-end">
                 <AnimatePresence mode="popLayout">
-                  {messages.map((msg) => (
-                    <ChatMessage key={msg.id} message={msg} onFollowUp={(p) => handleSubmit(p)} onSwitchModel={handleSwitchModel} />
-                  ))}
+                  {messages.map((msg, idx) => {
+                    const isLastAssistant = msg.role === 'assistant' && !msg.needsModelSwitch && idx === messages.length - 1 && !isGenerating
+                    return (
+                      <ChatMessage
+                        key={msg.id}
+                        message={msg}
+                        onFollowUp={(p) => handleSubmit(p)}
+                        onSwitchModel={handleSwitchModel}
+                        onRegenerate={isLastAssistant ? () => handleRegenerate(msg.id) : undefined}
+                      />
+                    )
+                  })}
                 </AnimatePresence>
                 {isGenerating && (
                   <TypingIndicator

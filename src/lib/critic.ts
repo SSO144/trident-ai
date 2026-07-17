@@ -13,9 +13,13 @@
 // This is more effective than the existing fix pass because the critic
 // produces structured, specific issues instead of vague "fix the bugs" prompts.
 
-import { callOpenRouter, isOpenRouterConfigured } from './openrouter'
+import { callOpenRouter, isOpenRouterConfigured, OPENROUTER_REVIEWER_MODEL } from './openrouter'
 
-const CRITIC_MODEL = process.env.TRIDENT_CRITIC_MODEL || process.env.OPENROUTER_REVIEWER_MODEL || 'openai/gpt-oss-120b:free'
+// NOTE: don't hardcode a `:free` slug literal here — free models get
+// retired by OpenRouter periodically. OPENROUTER_REVIEWER_MODEL already
+// resolves to a live default and callOpenRouter() auto-fails-over through
+// FREE_MODEL_CHAIN if it turns out to be dead. See openrouter.ts.
+const CRITIC_MODEL = process.env.TRIDENT_CRITIC_MODEL || OPENROUTER_REVIEWER_MODEL
 
 const CRITIC_SYSTEM = `You are a senior game developer reviewing code. Your job is to find SPECIFIC, ACTIONABLE issues that would prevent the game from working correctly or feeling good.
 

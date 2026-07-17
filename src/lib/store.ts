@@ -258,6 +258,12 @@ interface AppState {
   createConversation: () => string
   addMessage: (convId: string, message: Message) => void
   setActiveConversation: (id: string | null) => void
+  renameConversation: (id: string, title: string) => void
+  deleteConversation: (id: string) => void
+  /** Removes a message and everything after it in that conversation — used
+   * to regenerate a response (drop the old assistant reply, resend the same
+   * user turn). */
+  truncateMessagesFrom: (convId: string, messageId: string) => void
   isGenerating: boolean
   setIsGenerating: (v: boolean) => void
   activeAgent: string | null
@@ -321,6 +327,41 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
   setActiveConversation: (id) => set({ activeConversationId: id, view: 'chat' }),
+  renameConversation: (id, title) => {
+    const trimmed = title.trim()
+    if (!trimmed) return
+    set((s) => {
+      const updated = s.conversations.map((c) =>
+        c.id === id ? { ...c, title: trimmed.slice(0, 80) } : c
+      )
+      persistConversations(updated)
+      return { conversations: updated }
+    })
+  },
+  deleteConversation: (id) => {
+    set((s) => {
+      const updated = s.conversations.filter((c) => c.id !== id)
+      persistConversations(updated)
+      const wasActive = s.activeConversationId === id
+      return {
+        conversations: updated,
+        activeConversationId: wasActive ? null : s.activeConversationId,
+        view: wasActive ? 'landing' : s.view,
+      }
+    })
+  },
+  truncateMessagesFrom: (convId, messageId) => {
+    set((s) => {
+      const updated = s.conversations.map((c) => {
+        if (c.id !== convId) return c
+        const idx = c.messages.findIndex((m) => m.id === messageId)
+        if (idx === -1) return c
+        return { ...c, messages: c.messages.slice(0, idx) }
+      })
+      persistConversations(updated)
+      return { conversations: updated }
+    })
+  },
   isGenerating: false,
   setIsGenerating: (v) => set({ isGenerating: v }),
   activeAgent: null,
