@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { upgradePrompt } from '@/lib/prompt-upgrade'
-import { detectSimpleMessage, SIMPLE_PATH_SYSTEM } from '@/lib/simple-router'
+import { detectSimpleMessage, isConversationalMessage, SIMPLE_PATH_SYSTEM, CONVERSATIONAL_SPECIALIST_SYSTEM } from '@/lib/simple-router'
 import { testCode, buildTestFixPrompt } from '@/lib/test-agent'
 import { buildRetrySystemPrompt } from '@/lib/retry-prompt'
 import {
@@ -12,7 +12,7 @@ import {
   TRITOS_SCALE_CONFIG,
   type TritosScale,
 } from '@/lib/tritos'
-import { callOpenRouter, isOpenRouterConfigured, OPENROUTER_FALLBACK_MODEL } from '@/lib/openrouter'
+import { callOpenRouter, isOpenRouterConfigured, OPENROUTER_FALLBACK_MODEL, OPENROUTER_PROMPTFORGE_MODEL } from '@/lib/openrouter'
 import { callSpecialist, callSpecialistForFix, type SpecialistTier } from '@/lib/provider-router'
 import { detectFollowUp } from '@/lib/followup-detector'
 import { buildFileContext, MODIFICATION_MODE_PROMPT, type ProjectFile } from '@/lib/context-builder'
@@ -23,6 +23,7 @@ import { generatePlan, formatPlanForContext, type Plan } from '@/lib/planner'
 import { critiqueCode, formatCritiqueForFixPrompt } from '@/lib/critic'
 import { getVisualQualityMandate } from '@/lib/visual-mandate'
 import { getOrCreateUser } from '@/lib/auth-helpers'
+import { createProgressEntry, addProgressEvent, markProgressComplete } from '@/lib/progress-store'
 
 // ─── TridentAI server-side chat engine ──────────────────────────────────────
 // All Groq API calls happen here, server-side, using secret keys read from
@@ -32,7 +33,7 @@ import { getOrCreateUser } from '@/lib/auth-helpers'
 //   GROQ_SERVER_1_KEY ... GROQ_SERVER_10_KEY   (one per load-balanced server)
 // At minimum, set GROQ_SERVER_1_KEY — any slots left unset are skipped.
 
-export const maxDuration = 300
+export const maxDuration = 60
 
 const GROQ_API = 'https://api.groq.com/openai/v1/chat/completions'
 // llama-3.1-8b-instant and llama-3.3-70b-versatile are deprecated by Groq
@@ -417,67 +418,160 @@ function buildSystemPrompt(tier: QualityTier, agentKey: string): string {
  */
 function needsWebSearch(message: string): boolean {
   const m = message.toLowerCase()
+  // Time-sensitive queries
   if (/\b(today|tonight|right now|current(ly)?|latest|recent|live|ongoing|happening now)\b/.test(m)) return true
   if (/\b(who (won|is winning|won the|won last)|who is (the )?(current|new|latest))\b/.test(m)) return true
   if (/\b(what('s| is) the (score|result|winner|champion|record|standing))\b/.test(m)) return true
+  // News and announcements
   if (/\b(news|headline|announcement|just (released|announced|dropped|launched))\b/.test(m)) return true
-  if (/\b202[4-9]\b/.test(m)) return true
+  // Recent years — often asking about current info (v1.3: include 2023+)
+  if (/\b202[3-9]\b/.test(m)) return true
+  // Explicit search requests
   if (/\b(search (for|the web)?|look up|google|check online|find out)\b/.test(m)) return true
+  // Price and availability queries
   if (/\b(price of|cost of|how much (is|does|did)|available now|in stock)\b/.test(m)) return true
+  // v1.1: Additional patterns for queries that need current info
+  // "what is X in 2025", "is X still", "X these days", "X nowadays"
+  if (/\b(still|anymore|these days|nowadays|as of|this year|this month|this week)\b/.test(m)) return true
+  // Comparison with "best" or "top" that implies current ranking
+  if (/\b(best|top|recommended|popular)\b.*\b(202[3-9]|this year|right now|current)\b/.test(m)) return true
+  // "when did X happen" / "when was X released"
+  if (/\bwhen (did|was|will|is)\b.*\b(release|launch|come out|happen|announce)\b/.test(m)) return true
+  // v1.3: Service status checks — "is X down", "is X working"
+  if (/\bis .+ (down|working|up|offline|online|outage)\b/.test(m)) return true
+  // v1.3: Events / changes — "what happened to X"
+  if (/\bwhat happened (to|with)\b/.test(m)) return true
+  // v1.3: Tech/tool comparisons — "compare X vs Y", "should I use X or Y"
+  if (/\bcompare\b.*\bvs\b/.test(m)) return true
+  if (/\bshould i (use|choose|pick|go with)\b.*\bor\b/.test(m)) return true
+  // v1.3: "X vs Y" where both look like named tools/products
+  if (/\b\w+\s+vs\s+\w+\b/.test(m) && /\b(better|which|compare|recommend|choose|use)\b/.test(m)) return true
   return false
 }
 
 /**
+ * v1.3: Model-decided search — for ambiguous messages that don't match the
+ * heuristic but might need current info. Uses a lightweight OpenRouter call
+ * to decide whether to search. Only activates when OpenRouter is configured
+ * (to avoid extra Groq calls that compete for the shared TPM budget).
+ */
+async function modelDecidesSearch(message: string): Promise<{ shouldSearch: boolean; searchQuery: string }> {
+  if (!isOpenRouterConfigured()) return { shouldSearch: false, searchQuery: '' }
+
+  try {
+    const result = await callOpenRouter(OPENROUTER_PROMPTFORGE_MODEL, [
+      { role: 'system', content: 'You decide whether a user message needs current web information to answer well. Respond with JSON: {"search": true/false, "query": "search query if true"}. Only search for: current events, recent changes, prices, comparisons of current tools, factual claims that could be outdated. Do NOT search for: coding questions, game development, general knowledge, math, creative writing.' },
+      { role: 'user', content: message.slice(0, 500) },
+    ], { temperature: 0.2, maxTokens: 100, timeoutMs: 5000 })
+
+    const parsed = JSON.parse(result.trim())
+    return { shouldSearch: !!parsed.search, searchQuery: parsed.query || message }
+  } catch {
+    return { shouldSearch: false, searchQuery: '' }
+  }
+}
+
+/**
  * Perform a web search and return formatted results as a string, or null on failure.
- * Prefers SERPER_API_KEY (Google results) > BRAVE_SEARCH_API_KEY > DuckDuckGo instant answers.
+ * Prefers SERPER_API_KEY (Google results) > BRAVE_SEARCH_API_KEY > z-ai-web-dev-sdk > DuckDuckGo instant answers.
+ * v1.1: Added z-ai-web-dev-sdk as a search provider with timeout protection.
  */
 async function performWebSearch(query: string): Promise<{ results: string; engine: string } | null> {
   try {
     const serperKey = process.env.SERPER_API_KEY
     if (serperKey) {
-      const res = await fetch('https://google.serper.dev/search', {
-        method: 'POST',
-        headers: { 'X-API-KEY': serperKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ q: query, num: 6 }),
-      })
-      if (res.ok) {
-        const data = await res.json()
-        const items: string[] = []
-        if (data.answerBox?.answer) items.push(`Answer: ${data.answerBox.answer}`)
-        else if (data.answerBox?.snippet) items.push(`Answer: ${data.answerBox.snippet}`)
-        for (const r of (data.organic || []).slice(0, 5)) {
-          items.push(`• ${r.title}\n  ${r.snippet}\n  ${r.link}`)
+      try {
+        const controller = new AbortController()
+        const timeout = setTimeout(() => controller.abort(), 8000)
+        const res = await fetch('https://google.serper.dev/search', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: { 'X-API-KEY': serperKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ q: query, num: 6 }),
+        }).finally(() => clearTimeout(timeout))
+        if (res.ok) {
+          const data = await res.json()
+          const items: string[] = []
+          let idx = 1
+          if (data.answerBox?.answer) { items.push(`[1] Answer: ${data.answerBox.answer}`); idx = 2 }
+          else if (data.answerBox?.snippet) { items.push(`[1] Answer: ${data.answerBox.snippet}`); idx = 2 }
+          for (const r of (data.organic || []).slice(0, 5)) {
+            items.push(`[${idx}] ${r.title}\n    ${r.snippet}\n    ${r.link}`)
+            idx++
+          }
+          if (items.length) return { results: items.join('\n\n'), engine: 'Google (Serper)' }
         }
-        if (items.length) return { results: items.join('\n\n'), engine: 'Google (Serper)' }
+      } catch (e) {
+        console.warn('[TridentAI] Serper search failed:', e instanceof Error ? e.message : e)
       }
     }
 
     const braveKey = process.env.BRAVE_SEARCH_API_KEY
     if (braveKey) {
-      const res = await fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=5`, {
-        headers: { Accept: 'application/json', 'Accept-Encoding': 'gzip', 'X-Subscription-Token': braveKey },
-      })
-      if (res.ok) {
-        const data = await res.json()
-        const items = (data.web?.results || []).slice(0, 5).map((r: { title: string; description: string; url: string }) =>
-          `• ${r.title}\n  ${r.description}\n  ${r.url}`)
-        if (items.length) return { results: items.join('\n\n'), engine: 'Brave Search' }
+      try {
+        const controller = new AbortController()
+        const timeout = setTimeout(() => controller.abort(), 8000)
+        const res = await fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=5`, {
+          signal: controller.signal,
+          headers: { Accept: 'application/json', 'Accept-Encoding': 'gzip', 'X-Subscription-Token': braveKey },
+        }).finally(() => clearTimeout(timeout))
+        if (res.ok) {
+          const data = await res.json()
+          const items: string[] = []
+          let bIdx = 1
+          for (const r of (data.web?.results || []).slice(0, 5) as { title: string; description: string; url: string }[]) {
+            items.push(`[${bIdx}] ${r.title}\n    ${r.description}\n    ${r.url}`)
+            bIdx++
+          }
+          if (items.length) return { results: items.join('\n\n'), engine: 'Brave Search' }
+        }
+      } catch (e) {
+        console.warn('[TridentAI] Brave search failed:', e instanceof Error ? e.message : e)
       }
     }
 
-    // DuckDuckGo instant answers — no key required, covers many factual queries
-    const ddgRes = await fetch(
-      `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
-      { headers: { 'User-Agent': 'TridentAI/1.0' } },
-    )
-    if (ddgRes.ok) {
-      const ddg = await ddgRes.json()
-      const parts: string[] = []
-      if (ddg.AbstractText) parts.push(`${ddg.Heading}: ${ddg.AbstractText} (${ddg.AbstractURL})`)
-      for (const rel of (ddg.RelatedTopics || []).slice(0, 5)) {
-        if (rel.Text && rel.FirstURL) parts.push(`• ${rel.Text}\n  ${rel.FirstURL}`)
+    // v1.1: Try z-ai-web-dev-sdk for web search if available
+    try {
+      const ZAI = (await import('z-ai-web-dev-sdk')).default
+      const zai = await ZAI.create()
+      const searchResults = await zai.functions.invoke('web_search', {
+        query: query,
+        num: 5,
+      })
+      if (searchResults && searchResults.length > 0) {
+        const items: string[] = []
+        let zIdx = 1
+        for (const r of searchResults as { name?: string; url?: string; snippet?: string }[]) {
+          items.push(`[${zIdx}] ${r.name || 'Result'}\n    ${r.snippet || ''}\n    ${r.url || ''}`)
+          zIdx++
+        }
+        return { results: items.join('\n\n'), engine: 'ZAI Search' }
       }
-      if (parts.length) return { results: parts.join('\n\n'), engine: 'DuckDuckGo' }
+    } catch (e) {
+      // z-ai-web-dev-sdk may not be configured — that's fine
+      console.warn('[TridentAI] ZAI search not available:', e instanceof Error ? e.message : e)
+    }
+
+    // DuckDuckGo instant answers — no key required, covers many factual queries
+    try {
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 8000)
+      const ddgRes = await fetch(
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
+        { signal: controller.signal, headers: { 'User-Agent': 'TridentAI/1.0' } },
+      ).finally(() => clearTimeout(timeout))
+      if (ddgRes.ok) {
+        const ddg = await ddgRes.json()
+        const parts: string[] = []
+        let dIdx = 1
+        if (ddg.AbstractText) { parts.push(`[1] ${ddg.Heading}: ${ddg.AbstractText}\n    ${ddg.AbstractURL}`); dIdx = 2 }
+        for (const rel of (ddg.RelatedTopics || []).slice(0, 5)) {
+          if (rel.Text && rel.FirstURL) { parts.push(`[${dIdx}] ${rel.Text}\n    ${rel.FirstURL}`); dIdx++ }
+        }
+        if (parts.length) return { results: parts.join('\n\n'), engine: 'DuckDuckGo' }
+      }
+    } catch (e) {
+      console.warn('[TridentAI] DuckDuckGo search failed:', e instanceof Error ? e.message : e)
     }
 
     return null
@@ -751,7 +845,8 @@ interface ChatResult {
   testFixesApplied?: number
 }
 
-const MAX_RETRIES = 2
+const MAX_RETRIES = 1  // v1.2: reduced from 2 — timeout protection
+const MAX_API_CALLS_PER_REQUEST = 6  // v1.2: safety cap to prevent deep-thinking loops
 
 /**
  * Detect whether an error message indicates the prompt exceeded the model's
@@ -808,15 +903,14 @@ function isRateLimitError(errMsg: string): boolean {
 // v0.4.1: bumped from 45000 to 50000 — DeepSeek V3 via OpenRouter is slightly
 // slower than Groq but still fast enough to complete the full pipeline
 // (specialist + JSDOM + review + fix) within this budget.
-const TIME_BUDGET_MS = 50000
-const OPTIONAL_CHECK_MIN_MS = 18000
-const FIX_PASS_MIN_MS = 20000
+const TIME_BUDGET_MS = 48000  // v1.2: reduced from 90000 — Vercel Hobby plan kills functions at 60s
+const OPTIONAL_CHECK_MIN_MS = 10000  // v1.2: reduced from 15000 — allows more pipeline steps within budget
+const FIX_PASS_MIN_MS = 12000  // v1.2: reduced from 18000
 
 function callBudgetMs(timeLeft: () => number, reservedMs = 4000): number {
-  // v0.4.1: raised ceiling from 30000 to 40000 — DeepSeek V3 via OpenRouter
-  // can take 15-25s for large outputs (8K-12K tokens). The old 30s ceiling
-  // was too tight for Extended/Ultra and caused mid-stream timeouts.
-  return Math.max(5000, Math.min(40000, timeLeft() - reservedMs))
+  // v1.2: lowered ceiling from 55000 to 25000 — with TIME_BUDGET_MS=48000
+  // individual calls must be shorter to fit multiple pipeline steps.
+  return Math.max(5000, Math.min(25000, timeLeft() - reservedMs))
 }
 
 export async function runChat(
@@ -829,11 +923,14 @@ export async function runChat(
   requestStartTime: number = Date.now(),
   projectFiles: ProjectFile[] = [],
   isFollowUp: boolean = false,
+  requestId: string = '',
 ): Promise<ChatResult> {
   const startTime = requestStartTime
   const timeLeft = () => TIME_BUDGET_MS - (Date.now() - startTime)
   const errors: string[] = []
   const thinking = getThinkingParams(thinkingLevel)
+  let bestContent = ''  // v1.2: Track best output so far for timeout fallback
+  let apiCallCount = 0  // v1.2: Safety cap on total API calls per request
 
   // v0.5: Build file context for follow-ups. If the user is modifying
   // existing code, prepend the current project files so the specialist
@@ -846,6 +943,9 @@ export async function runChat(
     ? `${fileContext.contextBlock}\n\n[USER REQUEST]\n${message}`
     : message
   const modificationSuffix = isFollowUp ? MODIFICATION_MODE_PROMPT : ''
+
+  // ─── Progress: classifying ──────────────────────────────────────────────
+  if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'classifying', message: 'Analyzing your message...', progress: 5 })
 
   // Emergency fallback: the user explicitly opted to switch off Groq after
   // seeing a "Groq is rate-limited, switch backends?" prompt. Single
@@ -912,6 +1012,10 @@ export async function runChat(
       const messages = buildBudgetedMessages(systemPrompt, history, effectiveMessage, thinking.tier)
       const specialistTier: SpecialistTier = thinking.tier === 'ultracode' ? 'normal-ultra' : 'normal-extended'
 
+      // ─── Progress: generating ────────────────────────────────────────────
+      if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'generating', message: 'Generating response...', progress: 30 })
+
+      apiCallCount++
       let specialistResult = await callSpecialist(messages, specialistTier, {
         temperature: thinking.temperature,
         maxTokens: thinking.maxTokens,
@@ -919,9 +1023,12 @@ export async function runChat(
         timeoutMs: callBudgetMs(timeLeft, 6000),
       })
       let content = specialistResult.content
+      bestContent = content
 
       // ─── Validation retry loop (same as non-Ultra) ────────────────────
       if (!isReviewer) {
+        // ─── Progress: validating ────────────────────────────────────────
+        if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'validating', message: 'Validating output quality...', progress: 50 })
         for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
           if (timeLeft() < OPTIONAL_CHECK_MIN_MS) break
           const validation = validateOutput(content, thinking.tier, agentKey)
@@ -934,6 +1041,8 @@ export async function runChat(
             { role: 'assistant', content: truncatedPrev },
             { role: 'user', content: truncateMessage(rePrompt, 4000) },
           ]
+          apiCallCount++
+          if (apiCallCount > MAX_API_CALLS_PER_REQUEST) break
           const retryResult = await callSpecialistForFix(retryMessages, specialistTier, specialistResult.backend, {
             temperature: thinking.temperature,
             maxTokens: thinking.maxTokens,
@@ -941,6 +1050,7 @@ export async function runChat(
             timeoutMs: callBudgetMs(timeLeft),
           })
           content = retryResult.content
+          bestContent = content
           specialistResult = retryResult
         }
       }
@@ -950,9 +1060,12 @@ export async function runChat(
       let testVerdict: 'pass' | 'fix-needed' | 'skipped' | 'no-code' = 'skipped'
       let testFixesApplied = 0
       if (!isReviewer && normalQualityConfig.maxFixPasses > 0 && timeLeft() > OPTIONAL_CHECK_MIN_MS) {
+        // ─── Progress: testing ────────────────────────────────────────────
+        if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'testing', message: 'Running quality checks...', progress: 65 })
         let testResult = await testCode(message, content, servers, thinking.tier)
 
         // v10: Run critique pass — finds specific, actionable issues the test agent might miss
+        // v1.2: Critique always runs in Ultra/Extended path (tier is already filtered above)
         if (timeLeft() > OPTIONAL_CHECK_MIN_MS) {
           try {
             const critique = await critiqueCode(message, content, servers)
@@ -977,6 +1090,8 @@ export async function runChat(
         let fixPassesUsed = 0
 
         while (testVerdict === 'fix-needed' && testResult.issues.length > 0 && fixPassesUsed < normalQualityConfig.maxFixPasses && timeLeft() > FIX_PASS_MIN_MS) {
+          // ─── Progress: fixing ──────────────────────────────────────────
+          if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'fixing', message: 'Applying improvements...', progress: 75 })
           const fixPrompt = buildTestFixPrompt(testResult.issues)
           const truncatedPrev = stripPipelineMarkers(content).slice(0, 6000)
           const fixSystem = buildRetrySystemPrompt(thinking.tier, agentKey)
@@ -985,6 +1100,8 @@ export async function runChat(
             { role: 'assistant', content: truncatedPrev },
             { role: 'user', content: truncateMessage(fixPrompt, 4000) },
           ]
+          apiCallCount++
+          if (apiCallCount > MAX_API_CALLS_PER_REQUEST) break
           const fixResult = await callSpecialistForFix(fixMessages, specialistTier, specialistResult.backend, {
             temperature: thinking.temperature,
             maxTokens: thinking.maxTokens,
@@ -995,6 +1112,7 @@ export async function runChat(
 
           if (fixResult.content.split('\n').length >= content.split('\n').length * 0.8) {
             content = fixResult.content
+            bestContent = content
             specialistResult = fixResult
             testFixesApplied += testResult.issues.length
             testVerdict = 'pass'
@@ -1052,13 +1170,20 @@ export async function runChat(
       // prompt stays under MAX_PROMPT_CHARS.
       let messages = buildBudgetedMessages(systemPrompt, history, effectiveMessage, thinking.tier)
 
+      // ─── Progress: generating ──────────────────────────────────────────
+      if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'generating', message: 'Generating response...', progress: 30 })
+
+      apiCallCount++
       let content = await callGroq(apiKey, SPECIALIST_MODEL, messages, thinking, callBudgetMs(timeLeft))
+      bestContent = content
 
       // ─── Validation retry loop (compact retry prompt) ──────────────────
       // v0.4: Strip pipeline markers before sending prev output to retry —
       // saves ~200-400 tokens AND helps the model focus on the actual code
       // rather than the metadata blocks.
       if (!isReviewer && thinking.tier !== 'draft') {
+        // ─── Progress: validating ──────────────────────────────────────────
+        if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'validating', message: 'Validating output quality...', progress: 50 })
         for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
           if (timeLeft() < OPTIONAL_CHECK_MIN_MS) break // not enough time left for another round-trip
           const validation = validateOutput(content, thinking.tier, agentKey)
@@ -1073,7 +1198,10 @@ export async function runChat(
             { role: 'assistant', content: truncatedPrev },
             { role: 'user', content: truncateMessage(rePrompt, 4000) },
           ]
+          apiCallCount++
+          if (apiCallCount > MAX_API_CALLS_PER_REQUEST) break
           content = await callGroq(apiKey, SPECIALIST_MODEL, retryMessages, thinking, callBudgetMs(timeLeft))
+          bestContent = content
         }
       }
 
@@ -1085,10 +1213,13 @@ export async function runChat(
       let testVerdict: 'pass' | 'fix-needed' | 'skipped' | 'no-code' = 'skipped'
       let testFixesApplied = 0
       if (!isReviewer && thinking.tier !== 'draft' && normalQualityConfig.maxFixPasses > 0 && timeLeft() > OPTIONAL_CHECK_MIN_MS) {
+        // ─── Progress: testing ──────────────────────────────────────────
+        if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'testing', message: 'Running quality checks...', progress: 65 })
         let testResult = await testCode(message, content, servers, thinking.tier)
 
         // v10: Run critique pass
-        if (timeLeft() > OPTIONAL_CHECK_MIN_MS) {
+        // v1.2: Skip critique for standard tier — saves one API call, reduces timeout risk
+        if (timeLeft() > OPTIONAL_CHECK_MIN_MS && thinking.tier !== 'standard') {
           try {
             const critique = await critiqueCode(message, content, servers)
             if (critique.issues.length > 0) {
@@ -1112,6 +1243,8 @@ export async function runChat(
         let fixPassesUsed = 0
 
         while (testVerdict === 'fix-needed' && testResult.issues.length > 0 && fixPassesUsed < normalQualityConfig.maxFixPasses && timeLeft() > FIX_PASS_MIN_MS) {
+          // ─── Progress: fixing ──────────────────────────────────────────
+          if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'fixing', message: 'Applying improvements...', progress: 75 })
           const fixPrompt = buildTestFixPrompt(testResult.issues)
           const truncatedPrev = truncateMessage(stripPipelineMarkers(content), 6000)
           const fixSystem = buildRetrySystemPrompt(thinking.tier, agentKey)
@@ -1120,6 +1253,8 @@ export async function runChat(
             { role: 'assistant', content: truncatedPrev },
             { role: 'user', content: truncateMessage(fixPrompt, 4000) },
           ]
+          apiCallCount++
+          if (apiCallCount > MAX_API_CALLS_PER_REQUEST) break
           const fixedContent = await callGroq(apiKey, SPECIALIST_MODEL, fixMessages, thinking, callBudgetMs(timeLeft))
           fixPassesUsed++
 
@@ -1127,6 +1262,7 @@ export async function runChat(
           // (a fix shouldn't truncate the output).
           if (fixedContent.split('\n').length >= content.split('\n').length * 0.8) {
             content = fixedContent
+            bestContent = content
             testFixesApplied += testResult.issues.length
             testVerdict = 'pass'
           } else {
@@ -1219,12 +1355,14 @@ export async function runChat(
       const isReviewer = agentKey === 'code_reviewer'
       const systemPrompt = (isReviewer ? CODE_REVIEWER_PROMPT : buildSystemPrompt(thinking.tier, agentKey)) + modificationSuffix
       const messages = buildBudgetedMessages(systemPrompt, history, effectiveMessage, thinking.tier)
+      apiCallCount++
       let content = await callOpenRouter(OPENROUTER_FALLBACK_MODEL, messages, {
         temperature: thinking.temperature,
         maxTokens: thinking.maxTokens,
         topP: thinking.topP,
         timeoutMs: callBudgetMs(timeLeft),
       })
+      bestContent = content
 
       // Same quality safety net as the main Groq path — Groq being
       // rate-limited doesn't mean OpenRouter is, so we still validate and
@@ -1245,12 +1383,15 @@ export async function runChat(
             { role: 'assistant', content: truncatedPrev },
             { role: 'user', content: truncateMessage(rePrompt, 4000) },
           ]
+          apiCallCount++
+          if (apiCallCount > MAX_API_CALLS_PER_REQUEST) break
           content = await callOpenRouter(OPENROUTER_FALLBACK_MODEL, retryMessages, {
             temperature: thinking.temperature,
             maxTokens: thinking.maxTokens,
             topP: thinking.topP,
             timeoutMs: callBudgetMs(timeLeft),
           })
+          bestContent = content
         }
       }
 
@@ -1260,6 +1401,10 @@ export async function runChat(
         const testResult = await testCode(message, content, servers, thinking.tier)
         testVerdict = testResult.verdict
         if (testVerdict === 'fix-needed' && testResult.issues.length > 0 && timeLeft() > FIX_PASS_MIN_MS) {
+          apiCallCount++
+          if (apiCallCount > MAX_API_CALLS_PER_REQUEST) {
+            // Skip fix pass — already at API call limit
+          } else {
           const fixPrompt = buildTestFixPrompt(testResult.issues)
           // v0.4: Strip pipeline markers + use 6000-char budget (was 2000)
           const truncatedPrev = truncateMessage(stripPipelineMarkers(content), 6000)
@@ -1277,9 +1422,11 @@ export async function runChat(
           })
           if (fixedContent.split('\n').length >= content.split('\n').length * 0.8) {
             content = fixedContent
+            bestContent = content
             testFixesApplied = testResult.issues.length
             testVerdict = 'pass'
           }
+          } // end else (apiCallCount within limit)
         }
       }
 
@@ -1306,6 +1453,27 @@ export async function runChat(
     )
   }
   
+  // v1.2: Best-so-far fallback — if the pipeline partially completed but
+  // we ran out of time or API call budget, return the best content we have
+  // instead of throwing a generic error.
+  if (bestContent) {
+    let displayContent = bestContent
+      .replace(/<<TRIDENT_CONTEXT>>[\s\S]*?<<END_CONTEXT>>\n*/g, '')
+      .replace(/<<TRIDENT_CHECK>>[\s\S]*?<<END_CHECK>>\n*/g, '')
+      .trim()
+    if (!displayContent) displayContent = bestContent
+    console.warn('[TridentAI] Returning best-so-far content after pipeline bailout')
+    return {
+      content: displayContent,
+      agent: agent || 'game_coder',
+      tokensUsed: Math.round(bestContent.split(/\s+/).length * 1.3),
+      backend: 'groq',
+      serverName: 'best-so-far (timeout fallback)',
+      testVerdict: 'skipped',
+      testFixesApplied: 0,
+    }
+  }
+
   if (allErrors.includes('401') || allErrors.includes('403') || allErrors.toLowerCase().includes('forbidden') || allErrors.toLowerCase().includes('unauthorized')) {
     throw new Error('API access issue. Please check your Groq key in Settings → Custom Key, or try a different server.')
   }
@@ -1339,11 +1507,14 @@ export async function runChatTritos(
   requestStartTime: number = Date.now(),
   projectFiles: ProjectFile[] = [],
   isFollowUp: boolean = false,
+  requestId: string = '',
 ): Promise<ChatResult> {
   const startTime = requestStartTime
   const timeLeft = () => TIME_BUDGET_MS - (Date.now() - startTime)
   const errors: string[] = []
   const config = TRITOS_SCALE_CONFIG[scale]
+  let bestContent = ''  // v1.2: Track best output so far for timeout fallback
+  let apiCallCount = 0  // v1.2: Safety cap on total API calls per request
 
   // v0.5: Build file context for follow-ups (same as runChat).
   const tierKey = `tritos-${scale}`  // 'tritos-standard' | 'tritos-extended' | 'tritos-ultra'
@@ -1354,6 +1525,9 @@ export async function runChatTritos(
     ? `${fileContext.contextBlock}\n\n[USER REQUEST]\n${message}`
     : message
   const modificationSuffix = isFollowUp ? MODIFICATION_MODE_PROMPT : ''
+
+  // ─── Progress: classifying ──────────────────────────────────────────────
+  if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'classifying', message: 'Analyzing your message...', progress: 5 })
 
   // Emergency fallback: same idea as runChat's — user opted to switch off
   // Groq. Tritos's OWN specialist call (the skeptical prompt) moves to
@@ -1442,6 +1616,10 @@ export async function runChatTritos(
       ]
       const specialistTier: SpecialistTier = scale === 'ultra' ? 'tritos-ultra' : 'tritos-extended'
 
+      // ─── Progress: generating ────────────────────────────────────────────
+      if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'generating', message: 'Generating response...', progress: 30 })
+
+      apiCallCount++
       let specialistResult = await callSpecialist(specialistMessages, specialistTier, {
         temperature: tritosThinking.temperature,
         maxTokens: tritosThinking.maxTokens,
@@ -1449,8 +1627,11 @@ export async function runChatTritos(
         timeoutMs: callBudgetMs(timeLeft, 6000),
       })
       let content = specialistResult.content
+      bestContent = content
 
       // ─── Playtest (now with JSDOM execution testing inside) ────────────
+      // ─── Progress: testing ──────────────────────────────────────────────
+      if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'testing', message: 'Running quality checks...', progress: 60 })
       let playtestResult = timeLeft() > OPTIONAL_CHECK_MIN_MS
         ? await playtestCode(message, content, servers, scale)
         : { verdict: 'skipped' as const, issues: [], reason: 'not enough time left to playtest' }
@@ -1460,6 +1641,8 @@ export async function runChatTritos(
       let fixPassesUsed = 0
 
       while (playtestResult.verdict === 'fix' && fixPassesUsed < config.maxFixPasses && timeLeft() > FIX_PASS_MIN_MS) {
+        // ─── Progress: fixing ────────────────────────────────────────────
+        if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'fixing', message: 'Applying improvements...', progress: 75 })
         const hasRealBugs = playtestResult.issues.some(i => i.severity === 'critical' || i.severity === 'major')
         if (!hasRealBugs) {
           testVerdict = 'pass'
@@ -1479,6 +1662,8 @@ export async function runChatTritos(
         ]
 
         const fixThinking: ThinkingParams = { temperature: 0.5, maxTokens: config.specialistMaxTokens, topP: 0.88, tier: 'ultracode' }
+        apiCallCount++
+        if (apiCallCount > MAX_API_CALLS_PER_REQUEST) break
         const fixResult = await callSpecialistForFix(fixMessages, specialistTier, specialistResult.backend, {
           temperature: fixThinking.temperature,
           maxTokens: fixThinking.maxTokens,
@@ -1495,11 +1680,13 @@ export async function runChatTritos(
             .map((iss, i) => `${i + 1}. [${iss.severity.toUpperCase()}]${iss.line && iss.line !== 'N/A' ? ` (line ${iss.line})` : ''} ${iss.description}`)
             .join('\n')
           content = content + `\n\n---\n\n**[Tritos Playtest Note]** Found ${playtestResult.issues.length} bug${playtestResult.issues.length === 1 ? '' : 's'} but the fix pass was too long to apply. Known issues:\n\n${bugList}\n\nPlease review and address manually.`
+          bestContent = content
           testVerdict = 'fix-needed'
           break
         }
 
         content = fixResult.content
+        bestContent = content
         specialistResult = fixResult
         testFixesApplied += playtestResult.issues.length
         testVerdict = 'pass'
@@ -1563,11 +1750,18 @@ export async function runChatTritos(
         { role: 'user', content: safeUser },
       ]
 
+      // ─── Progress: generating ──────────────────────────────────────────
+      if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'generating', message: 'Generating response...', progress: 30 })
+
+      apiCallCount++
       let content = await callGroq(apiKey, SPECIALIST_MODEL, specialistMessages, tritosThinking, callBudgetMs(timeLeft))
+      bestContent = content
 
       // ─── Playtest (scale-aware: Ultra also runs the edge-case persona) ────
       // v0.4: JSDOM execution testing now runs FIRST inside playtestCode(),
       // catching real runtime bugs that the LLM playtester would miss.
+      // ─── Progress: testing ──────────────────────────────────────────────
+      if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'testing', message: 'Running quality checks...', progress: 60 })
       let playtestResult = timeLeft() > OPTIONAL_CHECK_MIN_MS
         ? await playtestCode(message, content, servers, scale)
         : { verdict: 'skipped' as const, issues: [], reason: 'not enough time left to playtest' }
@@ -1579,6 +1773,8 @@ export async function runChatTritos(
       // Loop up to maxFixPasses. Extended/Ultra re-verify with another
       // playtest after each fix instead of trusting the fix blindly.
       while (playtestResult.verdict === 'fix' && fixPassesUsed < config.maxFixPasses && timeLeft() > FIX_PASS_MIN_MS) {
+        // ─── Progress: fixing ──────────────────────────────────────────
+        if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'fixing', message: 'Applying improvements...', progress: 75 })
         const hasRealBugs = playtestResult.issues.some(i => i.severity === 'critical' || i.severity === 'major')
         if (!hasRealBugs) {
           testVerdict = 'pass'
@@ -1600,6 +1796,8 @@ export async function runChatTritos(
         ]
 
         const fixThinking: ThinkingParams = { temperature: 0.5, maxTokens: 3000, topP: 0.88, tier: 'ultracode' }
+        apiCallCount++
+        if (apiCallCount > MAX_API_CALLS_PER_REQUEST) break
         const fixedContent = await callGroq(apiKey, SPECIALIST_MODEL, fixMessages, fixThinking, callBudgetMs(timeLeft))
         fixPassesUsed++
 
@@ -1611,11 +1809,13 @@ export async function runChatTritos(
             .map((iss, i) => `${i + 1}. [${iss.severity.toUpperCase()}]${iss.line && iss.line !== 'N/A' ? ` (line ${iss.line})` : ''} ${iss.description}`)
             .join('\n')
           content = content + `\n\n---\n\n**[Tritos Playtest Note]** Found ${playtestResult.issues.length} bug${playtestResult.issues.length === 1 ? '' : 's'} but the fix pass was too long to apply. Known issues:\n\n${bugList}\n\nPlease review and address manually.`
+          bestContent = content
           testVerdict = 'fix-needed'
           break
         }
 
         content = fixedContent
+        bestContent = content
         testFixesApplied += playtestResult.issues.length
         testVerdict = 'pass'
 
@@ -1711,12 +1911,14 @@ export async function runChatTritos(
         ...tritosHistory,
         { role: 'user', content: truncateMessage(effectiveMessage, 2000) },
       ]
+      apiCallCount++
       let content = await callOpenRouter(OPENROUTER_FALLBACK_MODEL, specialistMessages, {
         temperature: 0.65,
         maxTokens: config.specialistMaxTokens,
         topP: 0.92,
         timeoutMs: callBudgetMs(timeLeft),
       })
+      bestContent = content
 
       // Same playtest + fix-pass safety net Tritos normally runs.
       // v0.4: fix-pass input now strips pipeline markers + uses 6000-char budget.
@@ -1733,6 +1935,8 @@ export async function runChatTritos(
           { role: 'assistant', content: truncatedPrev },
           { role: 'user', content: truncateMessage(fixPrompt, 4000) },
         ]
+        apiCallCount++
+        if (apiCallCount > MAX_API_CALLS_PER_REQUEST) break
         const fixedContent = await callOpenRouter(OPENROUTER_FALLBACK_MODEL, fixMessages, {
           temperature: 0.5,
           maxTokens: config.specialistMaxTokens,
@@ -1742,6 +1946,7 @@ export async function runChatTritos(
         fixPassesUsed++
         if (fixedContent.split('\n').length >= content.split('\n').length * 0.8) {
           content = fixedContent
+          bestContent = content
           fixesApplied += playtestResult.issues.length
         } else {
           break
@@ -1775,14 +1980,36 @@ export async function runChatTritos(
         : 'Groq is rate-limited and OpenRouter is not configured. Add OPENROUTER_API_KEY (free) in Vercel env vars to enable automatic fallback.',
     )
   }
+  // v1.2: Best-so-far fallback — if the pipeline partially completed but
+  // we ran out of time or API call budget, return the best content we have
+  // instead of throwing a generic error.
+  if (bestContent) {
+    let displayContent = bestContent
+      .replace(/<<TRIDENT_CONTEXT>>[\s\S]*?<<END_CONTEXT>>\n*/g, '')
+      .replace(/<<TRIDENT_CHECK>>[\s\S]*?<<END_CHECK>>\n*/g, '')
+      .trim()
+    if (!displayContent) displayContent = bestContent
+    console.warn('[Tritos] Returning best-so-far content after pipeline bailout')
+    return {
+      content: displayContent,
+      agent: agent || 'game_coder',
+      tokensUsed: Math.round(bestContent.split(/\s+/).length * 1.3),
+      backend: 'groq',
+      serverName: 'best-so-far (timeout fallback)',
+      testVerdict: 'skipped',
+      testFixesApplied: 0,
+    }
+  }
+
   throw new Error('Could not get a response from any provider. Please check your connection and try again.')
 }
 
 export async function POST(req: NextRequest) {
   const requestStartTime = Date.now()
+  let requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   try {
     const body = await req.json()
-    const { message, agent, history, thinkingLevel, serverId, customKey, model, scale, forceOpenRouterSpecialist, projectFiles } = body as {
+    const { message, agent, history, thinkingLevel, serverId, customKey, model, scale, forceOpenRouterSpecialist, projectFiles, requestId: clientRequestId } = body as {
       message: string
       agent: string | null
       history: { role: string; content: string }[]
@@ -1793,11 +2020,17 @@ export async function POST(req: NextRequest) {
       scale?: TritosScale
       forceOpenRouterSpecialist?: boolean
       projectFiles?: ProjectFile[]
+      requestId?: string
     }
 
     if (!message || typeof message !== 'string') {
       return NextResponse.json({ error: 'Missing message' }, { status: 400 })
     }
+
+    // ─── Progress: create progress entry ──────────────────────────────────
+    requestId = clientRequestId || requestId
+    createProgressEntry(requestId)
+    addProgressEvent(requestId, { type: 'status', stage: 'connecting', message: 'Connecting to AI service...', progress: 0 })
 
     // v0.5: Track the authenticated user (creates user row on first request,
     // updates last_seen + increments total_requests on every request).
@@ -1835,9 +2068,9 @@ export async function POST(req: NextRequest) {
     // 120b specialist, and the test agent entirely. Saves ~9K tokens and
     // ~6-8 seconds of latency on conversational messages.
     //
-    // Conservative: requires matching a conversational pattern AND having
-    // no technical indicators AND being short. Real coding questions always
-    // go through the full pipeline.
+    // v1.1: Now applies at ALL scales (not just draft) — a greeting at Ultra
+    // scale should NOT go through the game-generation pipeline. Also expanded
+    // to catch more conversational patterns.
     const simpleCheck = detectSimpleMessage(message)
     if (simpleCheck.isSimple) {
       try {
@@ -1854,60 +2087,88 @@ export async function POST(req: NextRequest) {
               { role: 'user', content: message },
             ],
             temperature: 0.6,
-            max_tokens: 256,
+            max_tokens: 512,
             top_p: 0.9,
           }),
         })
 
         if (simpleRes.ok) {
           const simpleData = await simpleRes.json()
-          const simpleContent = simpleData.choices?.[0]?.message?.content?.trim()
+          let simpleContent = simpleData.choices?.[0]?.message?.content?.trim()
           if (simpleContent) {
-            console.log(`[TridentAI] simple path: ${simpleCheck.reason}`)
-            return NextResponse.json({
-              content: simpleContent,
-              agent: 'simple',
-              tokensUsed: Math.round(simpleContent.split(/\s+/).length * 1.3),
-              backend: 'groq',
-              serverName: `${servers[0].name} (simple)`,
-              promptUpgraded: false,
-              promptUpgradeReason: 'simple path',
-              testVerdict: 'skipped',
-              testFixesApplied: 0,
-              simplePath: true,
-            })
+            // Strip <think> blocks from the simple response
+            simpleContent = simpleContent.replace(/<think>[\s\S]*?<\/think>\s*/gi, '').trim()
+            if (simpleContent) {
+              console.log(`[TridentAI] simple path: ${simpleCheck.reason}`)
+              return NextResponse.json({
+                content: simpleContent,
+                agent: 'simple',
+                tokensUsed: Math.round(simpleContent.split(/\s+/).length * 1.3),
+                backend: 'groq',
+                serverName: `${servers[0].name} (simple)`,
+                promptUpgraded: false,
+                promptUpgradeReason: 'simple path',
+                testVerdict: 'skipped',
+                testFixesApplied: 0,
+                simplePath: true,
+              })
+            }
           }
         }
-        // If the simple path failed, in draft mode return a friendly fallback
-        // instead of falling through to the game-generation pipeline.
-        const isDraftMode = !model && (thinkingLevel ?? 0) === 0 || model === 'normal' && (thinkingLevel ?? 0) === 0
-        if (isDraftMode) {
-          console.warn(`[TridentAI] simple path failed (${simpleRes.status}) in draft mode, using inline fallback`)
-          return NextResponse.json({ content: "Hey! I'm TridentAI. What are you building today?", agent: 'simple', tokensUsed: 20, backend: 'groq', simplePath: true, tritosMode: false, model: 'normal' })
-        }
-        console.warn(`[TridentAI] simple path failed (${simpleRes.status}), falling through to full pipeline`)
+        // v1.1: Simple path now applies at ALL scales — if the fast model
+        // fails, return a friendly fallback instead of falling through to the
+        // game-generation pipeline (which would misinterpret a greeting as a
+        // game request).
+        console.warn(`[TridentAI] simple path failed (${simpleRes?.status}), using inline fallback`)
+        return NextResponse.json({ content: "Hey! I'm TridentAI, your AI coding assistant. What are you working on today?", agent: 'simple', tokensUsed: 20, backend: 'groq', simplePath: true, tritosMode: false, model: 'normal' })
       } catch (simpleErr) {
-        const isDraftModeErr = !model && (thinkingLevel ?? 0) === 0 || model === 'normal' && (thinkingLevel ?? 0) === 0
-        if (isDraftModeErr) {
-          console.warn('[TridentAI] simple path error in draft mode, using inline fallback:', simpleErr)
-          return NextResponse.json({ content: "Hey! I'm TridentAI. What are you building today?", agent: 'simple', tokensUsed: 20, backend: 'groq', simplePath: true, tritosMode: false, model: 'normal' })
-        }
-        console.warn('[TridentAI] simple path error, falling through to full pipeline:', simpleErr)
+        console.warn('[TridentAI] simple path error, using inline fallback:', simpleErr)
+        return NextResponse.json({ content: "Hey! I'm TridentAI, your AI coding assistant. What are you working on today?", agent: 'simple', tokensUsed: 20, backend: 'groq', simplePath: true, tritosMode: false, model: 'normal' })
       }
     }
+
+    // ─── Conversational message detection ──────────────────────────────────
+    // v1.1: Catch messages that aren't strict greetings (so not caught by
+    // simple path) but are clearly conversational / non-technical. These
+    // should NOT go through PromptForge (which rewrites them into game specs)
+    // or the game-type detector / plan generator. They go through the
+    // specialist with a conversational system prompt instead.
+    const isConvo = isConversationalMessage(message)
 
     // ─── Web search (before model routing) ────────────────────────────────
     // Run a quick web search when the message asks about current events,
     // scores, news, prices, or recent facts so the LLM has up-to-date data.
+    // v1.2: Skip web search for conversational messages — they don't need it
+    // and it adds latency.
+    // v1.3: Two-tier search: heuristic match first (fast), then model-decided
+    // search for ambiguous cases (only when OpenRouter is configured).
     let webSearchContext = ''
     let webSearchEngine = ''
-    if (needsWebSearch(message)) {
-      console.log('[TridentAI] web search triggered for:', message.slice(0, 80))
+    if (!isConvo && needsWebSearch(message)) {
+      console.log('[TridentAI] web search triggered (heuristic) for:', message.slice(0, 80))
+      if (requestId) addProgressEvent(requestId, { type: 'search', query: message.slice(0, 80) })
       const searchResult = await performWebSearch(message)
       if (searchResult) {
-        webSearchContext = `\n\n[WEB SEARCH RESULTS — ${searchResult.engine}]\n${searchResult.results}\n[END WEB SEARCH RESULTS]\nUse the above search results to answer accurately and cite the source where relevant.`
+        webSearchContext = `\n\n[WEB SEARCH RESULTS — ${searchResult.engine}]\n${searchResult.results}\n[END WEB SEARCH RESULTS]\nCITATION RULES: Reference results by number like [1], [2]. Include source URLs as markdown links: [source name](URL). If results are inconclusive, say so. If no relevant results found, say you couldn't find current information rather than guessing.`
         webSearchEngine = searchResult.engine
         console.log(`[TridentAI] web search OK (${searchResult.engine}), ${searchResult.results.length} chars`)
+      } else {
+        if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'search-skipped', message: 'Search unavailable, using existing knowledge' })
+      }
+    } else if (!isConvo && !simpleCheck?.isSimple && isOpenRouterConfigured()) {
+      // v1.3: Ambiguous message — let the model decide whether to search
+      const modelDecision = await modelDecidesSearch(message)
+      if (modelDecision.shouldSearch) {
+        console.log('[TridentAI] web search triggered (model-decided) for:', modelDecision.searchQuery.slice(0, 80))
+        if (requestId) addProgressEvent(requestId, { type: 'search', query: modelDecision.searchQuery.slice(0, 80) })
+        const searchResult = await performWebSearch(modelDecision.searchQuery)
+        if (searchResult) {
+          webSearchContext = `\n\n[WEB SEARCH RESULTS — ${searchResult.engine}]\n${searchResult.results}\n[END WEB SEARCH RESULTS]\nCITATION RULES: Reference results by number like [1], [2]. Include source URLs as markdown links: [source name](URL). If results are inconclusive, say so. If no relevant results found, say you couldn't find current information rather than guessing.`
+          webSearchEngine = searchResult.engine
+          console.log(`[TridentAI] web search OK (${searchResult.engine}), ${searchResult.results.length} chars`)
+        } else {
+          if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'search-skipped', message: 'Search unavailable, using existing knowledge' })
+        }
       }
     }
 
@@ -1923,6 +2184,66 @@ export async function POST(req: NextRequest) {
 
     if (resolvedModel === 'tritos') {
       const resolvedScale: TritosScale = scale ?? 'standard'
+
+      // ─── v1.2: Tritos conversational handling ─────────────────────────
+      // Skip PromptForge + game pipeline for conversational Tritos messages.
+      // Same logic as Normal model — messages like "hi", "tell me about AI",
+      // "do you like games" should get a natural response, not a game spec.
+      if (isConvo) {
+        console.log(`[TridentAI] Tritos conversational mode — skipping game pipeline`)
+        try {
+          const thinking = getThinkingParams(85)  // Tritos uses high thinking
+          const convoMessages = buildBudgetedMessages(
+            CONVERSATIONAL_SPECIALIST_SYSTEM,
+            history || [],
+            message,
+            thinking.tier,
+          )
+          let content = ''
+          // Try Groq first for speed
+          if (servers.length > 0) {
+            try {
+              content = await callGroq(servers[0].key, SPECIALIST_MODEL, convoMessages, { ...thinking, maxTokens: Math.min(thinking.maxTokens, 2000) }, callBudgetMs(() => TIME_BUDGET_MS - (Date.now() - requestStartTime), 3000))
+            } catch {
+              // Fall through to OpenRouter
+            }
+          }
+          if (!content && isOpenRouterConfigured()) {
+            content = await callOpenRouter(OPENROUTER_FALLBACK_MODEL, convoMessages, {
+              temperature: 0.6,
+              maxTokens: 1500,
+              topP: 0.9,
+              timeoutMs: callBudgetMs(() => TIME_BUDGET_MS - (Date.now() - requestStartTime), 3000),
+            })
+          }
+          // Strip <think> blocks
+          content = content.replace(/<think>[\s\S]*?<\/think>\s*/gi, '').trim()
+          if (!content) content = "I'm here to help! What would you like to work on?"
+
+          return NextResponse.json({
+            content,
+            agent: 'conversational',
+            tokensUsed: Math.round(content.split(/\s+/).length * 1.3),
+            backend: servers.length > 0 ? 'groq' : 'openrouter-fallback',
+            serverName: servers.length > 0 ? `${servers[0].name} (tritos-convo)` : 'OpenRouter (tritos-convo)',
+            promptUpgraded: false,
+            promptUpgradeReason: 'conversational mode (tritos)',
+            testVerdict: 'skipped',
+            testFixesApplied: 0,
+            simplePath: false,
+            tritosMode: true,
+            model: 'tritos',
+            scale: resolvedScale,
+            isFollowUp: false,
+            searchUsed: false,
+            searchEngine: undefined,
+          })
+        } catch (e) {
+          const errMsg = e instanceof Error ? e.message : String(e)
+          console.warn('[TridentAI] Tritos conversational mode failed, falling back to game pipeline:', errMsg)
+          // Fall through to full Tritos pipeline as last resort
+        }
+      }
 
       const hasPreviousCode = !!(projectFiles && projectFiles.length > 0)
       const followUpCheck = detectFollowUp(message, hasPreviousCode)
@@ -1976,9 +2297,16 @@ export async function POST(req: NextRequest) {
         requestStartTime,
         projectFiles || [],
         followUpCheck.isFollowUp,
+        requestId,
       )
+      // ─── Progress: result ──────────────────────────────────────────────
+      if (requestId) {
+        addProgressEvent(requestId, { type: 'result', progress: 100 })
+        markProgressComplete(requestId)
+      }
       return NextResponse.json({
         ...tritosResult,
+        requestId,
         promptUpgraded: tritosUpgrade.upgraded,
         promptUpgradeReason: tritosUpgrade.reason,
         simplePath: false,
@@ -2015,14 +2343,20 @@ export async function POST(req: NextRequest) {
     const followUpCheck = detectFollowUp(message, hasPreviousCode)
     console.log(`[TridentAI] Normal follow-up detection: ${followUpCheck.isFollowUp ? 'FOLLOW-UP' : 'from-scratch'} (${followUpCheck.reason})`)
 
-    const upgrade = forceOpenRouterSpecialist
-      ? { message, upgraded: false, reason: 'skipped (backup model request)', original: message }
+    // v1.1: Skip PromptForge for conversational messages — it rewrites them
+    // into game specs which causes the "everything is a game request" bug.
+    const upgrade = (forceOpenRouterSpecialist || isConvo)
+      ? { message, upgraded: false, reason: isConvo ? 'skipped (conversational)' : 'skipped (backup model request)', original: message }
       : await upgradePrompt(message, servers, { skipIfFollowUp: followUpCheck.isFollowUp })
 
     // ─── v10 Quality Boosters: RAG + Plan + Game-Type ──────────────────
+    // v1.1: Skip all quality boosters for conversational messages — they
+    // inject game-type requirements, visual mandates, and architecture plans
+    // that are inappropriate for casual conversation.
     let enhancedNormalMsg = upgrade.message
+    let useConvoPrompt = isConvo  // v1.1: flag to use conversational system prompt
 
-    if (!followUpCheck.isFollowUp && !forceOpenRouterSpecialist) {
+    if (!followUpCheck.isFollowUp && !forceOpenRouterSpecialist && !isConvo) {
       const gameType = detectGameType(message)
       const gameRequirements = getGameTypeRequirements(gameType)
       console.log(`[TridentAI] Game type: ${getGameTypeDisplayName(gameType)}`)
@@ -2049,6 +2383,63 @@ export async function POST(req: NextRequest) {
       enhancedNormalMsg += webSearchContext
     }
 
+    // v1.1: For conversational messages, use the conversational specialist
+    // prompt and skip validation/test-agent entirely.
+    if (useConvoPrompt) {
+      console.log(`[TridentAI] Conversational mode — skipping game pipeline`)
+      try {
+        const thinking = getThinkingParams(thinkingLevel ?? 0)
+        const convoMessages = buildBudgetedMessages(
+          CONVERSATIONAL_SPECIALIST_SYSTEM,
+          history || [],
+          enhancedNormalMsg,
+          thinking.tier,
+        )
+        let content = ''
+        // Try Groq first for speed
+        if (servers.length > 0) {
+          try {
+            content = await callGroq(servers[0].key, SPECIALIST_MODEL, convoMessages, { ...thinking, maxTokens: Math.min(thinking.maxTokens, 2000) }, callBudgetMs(() => TIME_BUDGET_MS - (Date.now() - requestStartTime), 3000))
+          } catch {
+            // Fall through to OpenRouter
+          }
+        }
+        if (!content && isOpenRouterConfigured()) {
+          content = await callOpenRouter(OPENROUTER_FALLBACK_MODEL, convoMessages, {
+            temperature: 0.6,
+            maxTokens: 1500,
+            topP: 0.9,
+            timeoutMs: callBudgetMs(() => TIME_BUDGET_MS - (Date.now() - requestStartTime), 3000),
+          })
+        }
+        // Strip <think> blocks
+        content = content.replace(/<think>[\s\S]*?<\/think>\s*/gi, '').trim()
+        if (!content) content = "I'm here to help! What would you like to work on?"
+
+        return NextResponse.json({
+          content,
+          agent: 'conversational',
+          tokensUsed: Math.round(content.split(/\s+/).length * 1.3),
+          backend: servers.length > 0 ? 'groq' : 'openrouter-fallback',
+          serverName: servers.length > 0 ? `${servers[0].name} (convo)` : 'OpenRouter (convo)',
+          promptUpgraded: false,
+          promptUpgradeReason: 'conversational mode',
+          testVerdict: 'skipped',
+          testFixesApplied: 0,
+          simplePath: false,
+          tritosMode: false,
+          model: 'normal',
+          isFollowUp: false,
+          searchUsed: !!webSearchEngine,
+          searchEngine: webSearchEngine || undefined,
+        })
+      } catch (e) {
+        const errMsg = e instanceof Error ? e.message : String(e)
+        console.warn('[TridentAI] Conversational mode failed, falling back:', errMsg)
+        // Fall through to normal pipeline as last resort
+      }
+    }
+
     const result = await runChat(
       enhancedNormalMsg,
       agent ?? null,
@@ -2059,13 +2450,20 @@ export async function POST(req: NextRequest) {
       requestStartTime,
       projectFiles || [],
       followUpCheck.isFollowUp,
+      requestId,
     )
 
     // Surface upgrade + test metadata in the JSON response. The UI doesn't
     // render these fields, so the upgrade stays "secret" — but they're
     // visible in the browser DevTools Network tab for debugging / transparency.
+    // ─── Progress: result ──────────────────────────────────────────────
+    if (requestId) {
+      addProgressEvent(requestId, { type: 'result', progress: 100 })
+      markProgressComplete(requestId)
+    }
     return NextResponse.json({
       ...result,
+      requestId,
       promptUpgraded: upgrade.upgraded,
       promptUpgradeReason: upgrade.reason,
       simplePath: false,
@@ -2082,6 +2480,11 @@ export async function POST(req: NextRequest) {
     // distinct shape so the UI can render an inline "switch backend?" prompt.
     if (e instanceof ModelUnavailableError) {
       console.warn(`[TridentAI] ${e.modelTrack} unavailable (${e.failedModel}): ${e.message}`)
+      // ─── Progress: error ──────────────────────────────────────────────
+      if (requestId) {
+        addProgressEvent(requestId, { type: 'error', message: e.message })
+        markProgressComplete(requestId)
+      }
       return NextResponse.json({
         needsModelSwitch: true,
         modelTrack: e.modelTrack,
@@ -2092,6 +2495,11 @@ export async function POST(req: NextRequest) {
     }
     const errMsg = e instanceof Error ? e.message : 'Unknown error'
     console.error('[TridentAI] /api/trident-chat top-level error:', e)
+    // ─── Progress: error ──────────────────────────────────────────────
+    if (requestId) {
+      addProgressEvent(requestId, { type: 'error', message: errMsg })
+      markProgressComplete(requestId)
+    }
     return NextResponse.json({ error: errMsg }, { status: 500 })
   }
 }
