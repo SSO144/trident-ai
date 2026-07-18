@@ -414,7 +414,8 @@ function buildSystemPrompt(tier: QualityTier, agentKey: string): string {
 
 /**
  * Heuristic: does this message need fresh web data to answer well?
- * Catches current-events, scores/results, year-specific facts, news, prices.
+ * Catches current-events, scores/results, year-specific facts, news, prices,
+ * sports, and any query about recent/recent-specific information.
  */
 function needsWebSearch(message: string): boolean {
   const m = message.toLowerCase()
@@ -422,6 +423,12 @@ function needsWebSearch(message: string): boolean {
   if (/\b(today|tonight|right now|current(ly)?|latest|recent|live|ongoing|happening now)\b/.test(m)) return true
   if (/\b(who (won|is winning|won the|won last)|who is (the )?(current|new|latest))\b/.test(m)) return true
   if (/\b(what('s| is) the (score|result|winner|champion|record|standing))\b/.test(m)) return true
+  // Sports and events — "most recent basketball match", "last football game",
+  // "NBA finals", "World Cup results", etc.
+  if (/\b(most recent|last |latest )\s*\b(game|match|race|fight|bout|tournament|championship|finals|playoff|season|round)\b/.test(m)) return true
+  if (/\b(game|match|race|fight|tournament|championship|finals|playoff)\b.*\b(score|result|winner|outcome|who won|played)\b/.test(m)) return true
+  if (/\b(score|result|winner|outcome|standing|leaderboard|bracket)\b/.test(m) && /\b(game|match|race|tonight|today|last|recent|latest|current)\b/.test(m)) return true
+  if (/\b(nba|nfl|mlb|nhl|fifa|premier league|champions league|world cup|olympics|super bowl|world series|march madness|wimbledon|french open|australian open|us open|pga|ufc|boxing|formula 1|f1|moto gp)\b/.test(m)) return true
   // News and announcements
   if (/\b(news|headline|announcement|just (released|announced|dropped|launched))\b/.test(m)) return true
   // Recent years — often asking about current info (v1.3: include 2023+)
@@ -430,21 +437,20 @@ function needsWebSearch(message: string): boolean {
   if (/\b(search (for|the web)?|look up|google|check online|find out)\b/.test(m)) return true
   // Price and availability queries
   if (/\b(price of|cost of|how much (is|does|did)|available now|in stock)\b/.test(m)) return true
-  // v1.1: Additional patterns for queries that need current info
-  // "what is X in 2025", "is X still", "X these days", "X nowadays"
+  // Additional patterns for queries that need current info
   if (/\b(still|anymore|these days|nowadays|as of|this year|this month|this week)\b/.test(m)) return true
   // Comparison with "best" or "top" that implies current ranking
   if (/\b(best|top|recommended|popular)\b.*\b(202[3-9]|this year|right now|current)\b/.test(m)) return true
   // "when did X happen" / "when was X released"
   if (/\bwhen (did|was|will|is)\b.*\b(release|launch|come out|happen|announce)\b/.test(m)) return true
-  // v1.3: Service status checks — "is X down", "is X working"
+  // Service status checks — "is X down", "is X working"
   if (/\bis .+ (down|working|up|offline|online|outage)\b/.test(m)) return true
-  // v1.3: Events / changes — "what happened to X"
+  // Events / changes — "what happened to X"
   if (/\bwhat happened (to|with)\b/.test(m)) return true
-  // v1.3: Tech/tool comparisons — "compare X vs Y", "should I use X or Y"
+  // Tech/tool comparisons — "compare X vs Y", "should I use X or Y"
   if (/\bcompare\b.*\bvs\b/.test(m)) return true
   if (/\bshould i (use|choose|pick|go with)\b.*\bor\b/.test(m)) return true
-  // v1.3: "X vs Y" where both look like named tools/products
+  // "X vs Y" where both look like named tools/products
   if (/\b\w+\s+vs\s+\w+\b/.test(m) && /\b(better|which|compare|recommend|choose|use)\b/.test(m)) return true
   return false
 }
@@ -473,11 +479,42 @@ async function modelDecidesSearch(message: string): Promise<{ shouldSearch: bool
 
 /**
  * Perform a web search and return formatted results as a string, or null on failure.
- * Prefers SERPER_API_KEY (Google results) > BRAVE_SEARCH_API_KEY > z-ai-web-dev-sdk > DuckDuckGo instant answers.
- * v1.1: Added z-ai-web-dev-sdk as a search provider with timeout protection.
+ * v16.1: ZAI Search is now the PRIMARY provider (always available, high quality).
+ * Falls back to: SERPER_API_KEY > BRAVE_SEARCH_API_KEY > DuckDuckGo.
+ * All providers have timeout protection. Current-events queries use recency_days.
  */
 async function performWebSearch(query: string): Promise<{ results: string; engine: string } | null> {
+  // Detect if this is a current-events query to pass recency_days
+  const isCurrentEvents = /\b(today|tonight|latest|recent|current|live|now|score|result|winner|this (week|month|year)|202[4-9]|last (game|match|night|week))\b/i.test(query)
+  const recencyDays = isCurrentEvents ? 7 : undefined
+
   try {
+    // ─── ZAI Search (PRIMARY — always available, high quality) ──────────
+    try {
+      const ZAI = (await import('z-ai-web-dev-sdk')).default
+      const zai = await ZAI.create()
+      const searchArgs: Record<string, unknown> = { query, num: 8 }
+      if (recencyDays) searchArgs.recency_days = recencyDays
+      const searchResults = await Promise.race([
+        zai.functions.invoke('web_search', searchArgs),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('ZAI search timeout')), 10000)),
+      ])
+      if (searchResults && Array.isArray(searchResults) && searchResults.length > 0) {
+        const items: string[] = []
+        let zIdx = 1
+        for (const r of searchResults as { name?: string; url?: string; snippet?: string; date?: string }[]) {
+          const dateStr = r.date && r.date !== 'N/A' ? ` (${r.date})` : ''
+          items.push(`[${zIdx}] ${r.name || 'Result'}${dateStr}\n    ${r.snippet || ''}\n    ${r.url || ''}`)
+          zIdx++
+        }
+        console.log(`[TridentAI] ZAI search returned ${searchResults.length} results`)
+        return { results: items.join('\n\n'), engine: 'ZAI Search' }
+      }
+    } catch (e) {
+      console.warn('[TridentAI] ZAI search failed:', e instanceof Error ? e.message : e)
+    }
+
+    // ─── Serper (Google results) — fallback if API key configured ───────
     const serperKey = process.env.SERPER_API_KEY
     if (serperKey) {
       try {
@@ -506,6 +543,7 @@ async function performWebSearch(query: string): Promise<{ results: string; engin
       }
     }
 
+    // ─── Brave Search — fallback if API key configured ──────────────────
     const braveKey = process.env.BRAVE_SEARCH_API_KEY
     if (braveKey) {
       try {
@@ -530,29 +568,7 @@ async function performWebSearch(query: string): Promise<{ results: string; engin
       }
     }
 
-    // v1.1: Try z-ai-web-dev-sdk for web search if available
-    try {
-      const ZAI = (await import('z-ai-web-dev-sdk')).default
-      const zai = await ZAI.create()
-      const searchResults = await zai.functions.invoke('web_search', {
-        query: query,
-        num: 5,
-      })
-      if (searchResults && searchResults.length > 0) {
-        const items: string[] = []
-        let zIdx = 1
-        for (const r of searchResults as { name?: string; url?: string; snippet?: string }[]) {
-          items.push(`[${zIdx}] ${r.name || 'Result'}\n    ${r.snippet || ''}\n    ${r.url || ''}`)
-          zIdx++
-        }
-        return { results: items.join('\n\n'), engine: 'ZAI Search' }
-      }
-    } catch (e) {
-      // z-ai-web-dev-sdk may not be configured — that's fine
-      console.warn('[TridentAI] ZAI search not available:', e instanceof Error ? e.message : e)
-    }
-
-    // DuckDuckGo instant answers — no key required, covers many factual queries
+    // ─── DuckDuckGo instant answers — last resort, no key required ──────
     try {
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), 8000)

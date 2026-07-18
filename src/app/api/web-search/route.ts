@@ -4,8 +4,9 @@ export const maxDuration = 30
 
 /**
  * Simple web search endpoint.
- * v1.1: Supports SERPER_API_KEY, BRAVE_SEARCH_API_KEY, z-ai-web-dev-sdk, then DuckDuckGo as fallback.
- * All searches have timeout protection.
+ * v16.1: ZAI Search is now the PRIMARY provider (always available, high quality).
+ * Falls back to: SERPER_API_KEY > BRAVE_SEARCH_API_KEY > DuckDuckGo.
+ * All searches have timeout protection. Current-events queries use recency_days.
  */
 export async function POST(req: NextRequest) {
   const { query } = await req.json()
@@ -13,11 +14,36 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Missing query' }, { status: 400 })
   }
 
-  const serperKey = process.env.SERPER_API_KEY
-  const braveKey = process.env.BRAVE_SEARCH_API_KEY
+  // Detect current-events for recency filtering
+  const isCurrentEvents = /\b(today|tonight|latest|recent|current|live|now|score|result|winner|this (week|month|year)|202[4-9]|last (game|match|night|week))\b/i.test(query)
+  const recencyDays = isCurrentEvents ? 7 : undefined
 
   try {
+    // ─── ZAI Search (PRIMARY — always available, high quality) ──────────
+    try {
+      const ZAI = (await import('z-ai-web-dev-sdk')).default
+      const zai = await ZAI.create()
+      const searchArgs: Record<string, unknown> = { query, num: 8 }
+      if (recencyDays) searchArgs.recency_days = recencyDays
+      const searchResults = await Promise.race([
+        zai.functions.invoke('web_search', searchArgs),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('ZAI search timeout')), 10000)),
+      ])
+      if (searchResults && searchResults.length > 0) {
+        const results = searchResults.map((r: { name?: string; url?: string; snippet?: string; host_name?: string; date?: string }) => ({
+          title: r.name || 'Result',
+          url: r.url || '',
+          snippet: r.snippet || '',
+          date: r.date,
+        })).filter((r: { title: string; url: string; snippet: string }) => r.url || r.snippet)
+        if (results.length > 0) return NextResponse.json({ results, engine: 'zai-search' })
+      }
+    } catch {
+      // ZAI search failed — try next provider
+    }
+
     // ─── Serper (Google results) ──────────────────────────────────────────
+    const serperKey = process.env.SERPER_API_KEY
     if (serperKey) {
       try {
         const controller = new AbortController()
@@ -43,6 +69,7 @@ export async function POST(req: NextRequest) {
     }
 
     // ─── Brave Search ────────────────────────────────────────────────────
+    const braveKey = process.env.BRAVE_SEARCH_API_KEY
     if (braveKey) {
       try {
         const controller = new AbortController()
@@ -65,26 +92,6 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // ─── z-ai-web-dev-sdk ────────────────────────────────────────────────
-    try {
-      const ZAI = (await import('z-ai-web-dev-sdk')).default
-      const zai = await ZAI.create()
-      const searchResults = await zai.functions.invoke('web_search', {
-        query: query,
-        num: 5,
-      })
-      if (searchResults && searchResults.length > 0) {
-        const results = searchResults.map((r: { name?: string; url?: string; snippet?: string; host_name?: string }) => ({
-          title: r.name || 'Result',
-          url: r.url || '',
-          snippet: r.snippet || '',
-        })).filter((r: { title: string; url: string; snippet: string }) => r.url || r.snippet)
-        if (results.length > 0) return NextResponse.json({ results, engine: 'zai-search' })
-      }
-    } catch {
-      // z-ai-web-dev-sdk may not be configured
-    }
-
     // ─── DuckDuckGo Instant Answers (no key required) ────────────────────
     try {
       const controller = new AbortController()
@@ -104,13 +111,13 @@ export async function POST(req: NextRequest) {
             results.push({ title: rel.Text.split(' - ')[0] || '', url: rel.FirstURL, snippet: rel.Text })
           }
         }
-        return NextResponse.json({ results, engine: 'duckduckgo', note: results.length === 0 ? 'No results — set SERPER_API_KEY or BRAVE_SEARCH_API_KEY for full web search' : undefined })
+        return NextResponse.json({ results, engine: 'duckduckgo', note: results.length === 0 ? 'No results found' : undefined })
       }
     } catch {
       // DuckDuckGo timeout
     }
 
-    return NextResponse.json({ results: [], engine: 'none', note: 'No search providers available. Set SERPER_API_KEY, BRAVE_SEARCH_API_KEY, or configure z-ai-web-dev-sdk.' })
+    return NextResponse.json({ results: [], engine: 'none', note: 'No search providers returned results.' })
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     return NextResponse.json({ error: `Search failed: ${msg}` }, { status: 500 })

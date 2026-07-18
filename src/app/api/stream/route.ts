@@ -1,19 +1,21 @@
 import { NextRequest } from 'next/server'
-import { getProgressEvents } from '@/lib/progress-store'
 
 /**
  * POST /api/stream
  *
  * SSE streaming endpoint that provides live progress updates while the AI
- * pipeline is running. Reads real progress events from the in-memory
- * progress store, which the /api/trident-chat route writes to.
+ * pipeline is running.
+ *
+ * v16.1: Instead of polling an in-memory store (which doesn't work across
+ * serverless instances), this now proxies the chat pipeline as an SSE stream.
+ * The frontend opens this stream, which internally calls the pipeline and
+ * emits progress events + the final result in real-time.
  *
  * Events emitted:
  *   - { type: 'connecting' }                     — request received
- *   - { type: 'status', stage: string }          — pipeline stage updates
- *   - { type: 'progress', message: string }      — progress description
- *   - { type: 'search', query: string }          — web search started
- *   - { type: 'result', data: object }           — final result
+ *   - { type: 'status', stage, message, progress } — pipeline stage updates
+ *   - { type: 'search', query }                  — web search started
+ *   - { type: 'result', data: object }           — final result (JSON)
  *   - { type: 'error', message: string }         — error occurred
  *   - { type: 'done' }                           — stream complete
  *
@@ -22,12 +24,15 @@ import { getProgressEvents } from '@/lib/progress-store'
  */
 export async function POST(req: NextRequest) {
   const body = await req.json()
-  const { requestId } = body as { requestId?: string }
+  const { requestId, chatBody } = body as {
+    requestId?: string
+    chatBody?: Record<string, unknown>
+  }
 
   const encoder = new TextEncoder()
 
-  if (!requestId) {
-    // No request ID — return a simple connecting event and done
+  if (!requestId || !chatBody) {
+    // No request ID or chat body — return a simple connecting event and done
     const stream = new ReadableStream({
       start(controller) {
         controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'connecting' })}\n\n`))
@@ -40,12 +45,23 @@ export async function POST(req: NextRequest) {
     })
   }
 
-  let lastIndex = 0
+  // Import the progress store and pipeline components
+  const { createProgressEntry, addProgressEvent, markProgressComplete, getProgressEvents } = await import('@/lib/progress-store')
+  const { runChat, runChatTritos, getServers, ModelUnavailableError } = await import('@/app/api/trident-chat/route')
+  const { detectSimpleMessage, isConversationalMessage, CONVERSATIONAL_SPECIALIST_SYSTEM } = await import('@/lib/simple-router')
+  const { detectFollowUp } = await import('@/lib/followup-detector')
+
+  const requestStartTime = Date.now()
+
+  // Create the progress entry
+  createProgressEntry(requestId!)
+
   let abortRequested = false
 
   const stream = new ReadableStream({
     async start(controller) {
       const send = (data: Record<string, unknown>) => {
+        if (abortRequested) return
         try {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`))
         } catch {
@@ -55,30 +71,63 @@ export async function POST(req: NextRequest) {
 
       send({ type: 'connecting' })
 
-      // Poll the progress store for up to 55 seconds
-      const startTime = Date.now()
-      const MAX_POLL_MS = 55_000
+      // Start polling for progress events in parallel while the pipeline runs
+      let pollIndex = 0
+      let pipelineDone = false
 
-      while (!abortRequested && Date.now() - startTime < MAX_POLL_MS) {
-        const result = getProgressEvents(requestId, lastIndex)
-
+      const pollInterval = setInterval(() => {
+        const result = getProgressEvents(requestId!, pollIndex)
         if (result) {
           for (const event of result.events) {
             send(event as unknown as Record<string, unknown>)
           }
-          lastIndex += result.events.length
+          pollIndex += result.events.length
+        }
+      }, 200) // Poll every 200ms for fast updates
 
-          if (result.completed) {
-            break
+      try {
+        // Run the pipeline by calling the queue/join route internally
+        const joinRes = await fetch(`http://localhost:3000/api/queue/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(chatBody),
+        })
+
+        const contentType = joinRes.headers.get('content-type') || ''
+        let finalData: Record<string, unknown> = {}
+
+        if (contentType.includes('application/json')) {
+          finalData = await joinRes.json()
+        } else {
+          const rawText = await joinRes.text().catch(() => '')
+          finalData = { error: `Server returned unexpected response (status ${joinRes.status})` }
+        }
+
+        // Flush any remaining progress events
+        clearInterval(pollInterval)
+        const finalResult = getProgressEvents(requestId!, pollIndex)
+        if (finalResult) {
+          for (const event of finalResult.events) {
+            send(event as unknown as Record<string, unknown>)
           }
         }
 
-        // Wait 500ms before polling again
-        await new Promise(r => setTimeout(r, 500))
+        // Send the final result
+        if (finalData.error) {
+          send({ type: 'error', message: String(finalData.error) })
+        } else {
+          send({ type: 'result', data: finalData })
+        }
+      } catch (e) {
+        clearInterval(pollInterval)
+        const errMsg = e instanceof Error ? e.message : 'Unknown error'
+        send({ type: 'error', message: errMsg })
+      } finally {
+        pipelineDone = true
+        markProgressComplete(requestId!)
+        send({ type: 'done' })
+        try { controller.close() } catch {}
       }
-
-      send({ type: 'done' })
-      try { controller.close() } catch {}
     },
     cancel() {
       abortRequested = true
