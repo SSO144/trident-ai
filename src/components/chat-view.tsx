@@ -1632,26 +1632,57 @@ export function ChatView() {
     }
 
     setIsGenerating(true)
-    setProgressStage('Connecting to AI service...')
-    setProgressPercent(0)
-    setIsSearching(false)
 
-    // Generate a requestId to correlate the progress stream with the pipeline
+    // Generate a requestId to correlate progress events with the pipeline
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
-    // v16.1: SSE stream now carries BOTH progress events AND the final result.
-    // The /api/stream endpoint proxies the pipeline and emits progress events
-    // in real-time, then sends the final result as a 'result' event.
-    // This ensures progress events and the pipeline run in the same serverless
-    // instance, fixing the race condition where events were never visible.
-    let progressAborted = false
+    // v16.2: Use sendChatGroq() directly (like v15 — proven to work).
+    // Progress updates are polled in parallel via /api/stream?requestId=...
+    // This avoids the broken /api/stream POST→internal-fetch-to-queue/join
+    // chain that caused "fetch failed" errors in v16/v16.1.
+
+    // Start progress polling in parallel with the chat request
+    let progressPollingDone = false
+    void (async () => {
+      let pollIndex = 0
+      while (!progressPollingDone) {
+        try {
+          const res = await fetch(`/api/stream?requestId=${encodeURIComponent(requestId)}&afterIndex=${pollIndex}`)
+          if (res.ok) {
+            const data = await res.json()
+            if (data?.events) {
+              for (const event of data.events) {
+                if (event.type === 'status' || event.type === 'progress') {
+                  const stage = event.message || event.stage || null
+                  setProgressStage(stage)
+                  if (event.progress) setProgressPercent(event.progress)
+                }
+                if (event.type === 'search') {
+                  setIsSearching(true)
+                  setProgressStage(`Searching: ${event.query}`)
+                }
+              }
+              pollIndex += data.events.length
+            }
+            if (data?.completed) break
+          }
+        } catch {
+          // Polling errors are non-fatal — the main chat request handles real errors
+        }
+        await new Promise(r => setTimeout(r, 500))
+      }
+    })()
 
     try {
-      // Build the chat request body (same as what sendChatGroq would send)
+      // Send at most the last 4 messages, and truncate each one to keep the
+      // total payload small. The server also enforces a hard context budget,
+      // but truncating here first means less data over the wire and avoids
+      // hitting Vercel's 4.5MB serverless request body limit on long chats.
       const MAX_MSG_CHARS = 6000
       const history = messages.slice(-4).map((m) => {
         const c = m.content
         if (c.length <= MAX_MSG_CHARS) return { role: m.role, content: c }
+        // Keep head + tail so context and final code are both preserved.
         const head = c.slice(0, Math.floor(MAX_MSG_CHARS * 0.55))
         const tail = c.slice(c.length - Math.floor(MAX_MSG_CHARS * 0.45))
         return {
@@ -1659,6 +1690,9 @@ export function ChatView() {
           content: `${head}\n\n…[truncated ${c.length - MAX_MSG_CHARS} chars]…\n\n${tail}`,
         }
       })
+      // v0.5: Extract files from the last assistant message to send as
+      // project context for follow-up detection. This gives the specialist
+      // the actual current code instead of relying on truncated history.
       const lastAssistantMsg = [...messages].reverse().find(
         (m) => m.role === 'assistant' && !m.content.startsWith('⚠️') && m.content.includes('```')
       )
@@ -1666,115 +1700,45 @@ export function ChatView() {
         ? extractFiles(lastAssistantMsg.content).map((f) => ({ name: f.name, code: f.code, lang: f.lang }))
         : []
 
-      const NORMAL_SCALE_TO_LEVEL: Record<string, number> = {
-        draft: 0, standard: 30, extended: 60, ultra: 95,
-      }
-      const thinkingLevel = NORMAL_SCALE_TO_LEVEL[normalScale ?? 'standard']
-      const activeServer = getActiveServer()
-      const customKey = getGroqKey()
-
-      const chatBody = {
-        message: text,
-        agent: activeAgent,
-        history,
-        thinkingLevel,
+      const result = await sendChatGroq(text, activeAgent, history, {
         model: modelChoice,
-        scale: modelChoice === 'tritos' ? (tritosScale ?? 'standard') : undefined,
-        forceOpenRouterSpecialist: retryOpts?.forceOpenRouterSpecialist ?? false,
-        serverId: typeof window !== 'undefined' && localStorage.getItem('trident_server_id') ? activeServer.id : 'auto',
-        customKey: customKey || undefined,
+        normalScale,
+        tritosScale,
+        forceOpenRouterSpecialist: retryOpts?.forceOpenRouterSpecialist,
+        onQueueUpdate: (update) => setQueueUpdate(update),
         projectFiles,
         requestId,
-      }
-
-      // Open the SSE stream — it runs the pipeline and returns progress + result
-      const streamRes = await fetch('/api/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestId, chatBody }),
       })
 
-      if (!streamRes.ok || !streamRes.body) {
-        throw new Error(`Stream request failed (status ${streamRes.status})`)
-      }
-
-      const reader = streamRes.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      let finalResult: Record<string, unknown> | null = null
-
-      while (!progressAborted) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue
-          try {
-            const event = JSON.parse(line.slice(6))
-
-            // Handle progress events
-            if (event.type === 'status' || event.type === 'progress') {
-              const stage = event.message || event.stage || null
-              setProgressStage(stage)
-              if (event.progress) setProgressPercent(event.progress)
-            }
-            if (event.type === 'search') {
-              setIsSearching(true)
-              setProgressStage(`Searching: ${event.query}`)
-            }
-
-            // Handle the final result
-            if (event.type === 'result' && event.data) {
-              finalResult = event.data as Record<string, unknown>
-            }
-            if (event.type === 'error') {
-              const errMsg = event.message || 'Unknown error from AI service'
-              throw new Error(errMsg)
-            }
-          } catch (e) {
-            // Re-throw errors we deliberately threw (from error events)
-            // but silently ignore JSON parse errors in SSE data lines
-            if (e instanceof Error && !e.message.includes('JSON')) throw e
-          }
-        }
-      }
-
-      // Process the final result
-      if (finalResult) {
-        if (finalResult.needsModelSwitch) {
-          addMessage(convId!, {
-            id: `msg-${Date.now()}`,
-            role: 'assistant',
-            content: (finalResult.message as string) || `${finalResult.modelTrack === 'tritos' ? 'Tritos' : 'Normal'} is currently rate-limited.`,
-            agent: activeAgent || 'game_coder',
-            timestamp: Date.now(),
-            needsModelSwitch: true,
-            modelTrack: finalResult.modelTrack as 'normal' | 'tritos',
-            canSwitchToOpenRouter: finalResult.canSwitchToOpenRouter as boolean,
-            originalUserText: text,
-          })
-          return
-        }
-
+      if (result.needsModelSwitch) {
         addMessage(convId!, {
           id: `msg-${Date.now()}`,
           role: 'assistant',
-          content: finalResult.content as string,
-          agent: finalResult.agent as string,
+          content: result.message || `${result.modelTrack === 'tritos' ? 'Tritos' : 'Normal'} is currently rate-limited.`,
+          agent: activeAgent || 'game_coder',
           timestamp: Date.now(),
-          tritosMode: !!finalResult.tritosMode,
-          searchUsed: !!finalResult.searchUsed,
-          searchEngine: finalResult.searchEngine as string | undefined,
+          needsModelSwitch: true,
+          modelTrack: result.modelTrack,
+          canSwitchToOpenRouter: result.canSwitchToOpenRouter,
+          originalUserText: text,
         })
-        addTokens((finalResult.tokensUsed as number) || 0)
-      } else {
-        throw new Error('No result received from AI service')
+        return
       }
+
+      addMessage(convId!, {
+        id: `msg-${Date.now()}`,
+        role: 'assistant',
+        content: result.content,
+        agent: result.agent,
+        timestamp: Date.now(),
+        tritosMode: !!result.tritosMode,
+        searchUsed: !!result.searchUsed,
+        searchEngine: result.searchEngine,
+      })
+      addTokens(result.tokensUsed || 0)
     } catch (err) {
       let errMsg = err instanceof Error ? err.message : 'Unknown error'
+      // Log the real error so it's visible in the browser console / Vercel logs.
       console.error('[TridentAI] Chat request failed:', err)
       // Sanitize: only hide messages that could leak raw request/response
       // internals (a literal API key, or a raw JSON error blob). Everything
@@ -1791,12 +1755,12 @@ export function ChatView() {
         timestamp: Date.now(),
       })
     } finally {
+      progressPollingDone = true
       setIsGenerating(false)
       setQueueUpdate(null)
       setProgressStage(null)
       setProgressPercent(0)
       setIsSearching(false)
-      progressAborted = true
     }
   }
 
