@@ -79,6 +79,7 @@ export interface ChatResult {
   searchEngine?: string
   model?: 'normal' | 'tritos'
   scale?: TritosScale
+  requestId?: string
   // Present instead of the fields above when Groq is fully rate-limited and
   // OpenRouter is available as a backup — the UI should render a "switch
   // backend?" prompt rather than treating this as a hard error.
@@ -112,6 +113,7 @@ export async function sendChatGroq(
     forceOpenRouterSpecialist?: boolean
     onQueueUpdate?: (state: QueueUpdate) => void
     projectFiles?: { name: string; code: string; lang: string }[]
+    requestId?: string
   } = {},
 ): Promise<ChatResult> {
   const activeServer = getActiveServer()
@@ -139,6 +141,7 @@ export async function sendChatGroq(
       // v0.5: Send the files extracted from the previous AI response so the
       // specialist can see the actual current project state on follow-ups.
       projectFiles: opts.projectFiles || [],
+      requestId: opts.requestId || undefined,
     }),
   })
 

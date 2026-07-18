@@ -119,3 +119,84 @@ viewer that looked broken.
   sends a follow-up prompt asking the AI to also produce a single
   self-contained `index.html` that visually demonstrates what the code
   does — so the user can always get a previewable version.
+
+## v1.2 Changes
+
+Four targeted fixes were applied:
+
+### 1. Normal model now handles conversation naturally
+
+**Root cause:** `detectSimpleMessage()` and `isConversationalMessage()` in
+`src/lib/simple-router.ts` were too conservative. Messages like "I like games"
+or "tell me about AI" fell through to PromptForge, which rewrote them into game
+specs. The task-intent indicators list was also too aggressive — words like
+"game" and "code" blocked conversational detection even in casual context.
+
+**Fix:**
+- Added `CONVERSATIONAL_OVERRIDE_PATTERNS` — 16 patterns that detect when
+  task-intent words appear in conversational context (e.g., "do you like
+  games?", "what is Unity?"). These override the task-intent block.
+- Separated `TASK_VERB_INDICATORS` from task nouns — "I like games" (verb=like)
+  is conversational, while "make a game" (verb=make) is a task.
+- Refactored `isConversationalMessage()` with clearer step-by-step logic.
+- Added Tritos conversational path — Tritos now also skips PromptForge and
+  the game pipeline for conversational messages.
+
+### 2. Timeout errors fixed across all thinking scales
+
+**Root cause:** `TIME_BUDGET_MS` was 90 seconds but Vercel Hobby plan kills
+serverless functions at 60 seconds. Extended/Ultra scales made 8+ sequential
+API calls, each taking 10-25 seconds. The pipeline didn't bail out early
+enough for simple inputs.
+
+**Fix:**
+- Reduced `TIME_BUDGET_MS` from 90000 → 48000 (48s, 12s buffer under 60s)
+- Reduced `callBudgetMs` ceiling from 55000 → 25000
+- Reduced `MAX_RETRIES` from 2 → 1 (cuts validation retry loops in half)
+- Added `bestContent` fallback — if the pipeline partially completes but
+  times out during a later stage, returns the best output so far
+- Added `apiCallCount` safety cap (max 6 API calls per request)
+- Skip critique pass for Standard tier (saves ~10-25s)
+- Changed `maxDuration` from 300 → 60 (matching Vercel Hobby limit)
+
+### 3. Live reasoning/progress stream
+
+**Root cause:** The `/api/stream` endpoint emitted fake estimated progress,
+completely disconnected from the actual AI pipeline.
+
+**Fix:**
+- New `src/lib/progress-store.ts` — in-memory progress store shared between
+  the pipeline writer and the stream reader. Auto-cleanup after 2 minutes.
+- `/api/stream` now polls the progress store for real events instead of
+  generating fake progress. Accepts `requestId` to correlate with the pipeline.
+- `trident-chat/route.ts` now emits progress events at key pipeline stages:
+  classifying, generating, validating, testing, fixing, etc.
+- Frontend generates a `requestId` and passes it to both the stream and the
+  chat request, enabling real-time progress correlation.
+- **No hidden chain-of-thought exposure** — only safe, high-level descriptions.
+
+### 4. Web search with model-decided triggering
+
+**Root cause:** Web search used a rule-based heuristic only. It missed
+ambiguous cases and ran even for conversational messages (wasting time).
+
+**Fix:**
+- Skip web search for conversational/simple messages
+- Added `modelDecidesSearch()` — lightweight OpenRouter call that lets the
+  model decide whether ambiguous messages need web search (5s timeout, 100
+  max tokens). Only activates when OpenRouter is configured.
+- Improved `needsWebSearch()` heuristic: added service status patterns
+  ("is X down"), event patterns ("what happened to X"), tech comparison
+  patterns ("should I use X or Y"), updated year pattern to 2023+.
+- Improved citation formatting: numbered references `[1]`, `[2]`, etc. with
+  explicit citation rules for the model.
+- Graceful failure: when search returns null, a progress event is emitted
+  and the model falls back to existing knowledge.
+
+### New environment variables
+
+- `OPENROUTER_API_KEY` — now recommended (free at openrouter.ai/keys).
+  Required for Extended/Ultra scales, model-decided search, and automatic
+  fallback when Groq is rate-limited.
+- `SERPER_API_KEY` — optional, for Google search results (web search feature).
+- `BRAVE_SEARCH_API_KEY` — optional, for Brave search results (web search feature).

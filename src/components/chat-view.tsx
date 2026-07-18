@@ -242,11 +242,17 @@ function TypingIndicator({
   useTritos = false,
   queueUpdate,
   onLeaveQueue,
+  progressStage,
+  progressPercent,
+  isSearching,
 }: {
   agent: string,
   useTritos?: boolean,
   queueUpdate?: QueueUpdate | null,
   onLeaveQueue?: () => void,
+  progressStage?: string | null,
+  progressPercent?: number,
+  isSearching?: boolean,
 }) {
   // ─── Queue state: show position + estimated wait ──────────────────────
   if (queueUpdate && queueUpdate.state === 'queued') {
@@ -328,7 +334,11 @@ function TypingIndicator({
     )
   }
 
-  // ─── Default: plain typing dots ───────────────────────────────────────
+  // ─── Default: typing dots with progress stage ────────────────────────
+  // v1.1: Show live progress stage and percentage when available
+  const displayStage = progressStage || null
+  const displayPercent = progressPercent || 0
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 8 }}
@@ -339,10 +349,29 @@ function TypingIndicator({
       <div className="shrink-0">
         <AgentAvatar useTritos={useTritos} />
       </div>
-      <div className="flex items-center gap-1 px-3 py-2 rounded-lg bg-card border border-border">
-        <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
-        <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
-        <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
+      <div className="flex flex-col gap-1.5 px-3 py-2.5 rounded-lg bg-card border border-border">
+        <div className="flex items-center gap-2">
+          {isSearching ? (
+            <Globe className="w-3.5 h-3.5 text-primary animate-pulse" />
+          ) : (
+            <>
+              <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
+              <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
+              <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
+            </>
+          )}
+          {displayStage && (
+            <span className="text-xs text-muted-foreground">{displayStage}</span>
+          )}
+        </div>
+        {displayPercent > 0 && (
+          <div className="w-32 h-1 rounded-full bg-muted overflow-hidden">
+            <div
+              className="h-full bg-primary rounded-full transition-all duration-500"
+              style={{ width: `${displayPercent}%` }}
+            />
+          </div>
+        )}
       </div>
     </motion.div>
   )
@@ -1013,7 +1042,7 @@ function ConnectionSettings({ compact = false }: { compact?: boolean }) {
               <button
                 onClick={() => { setActiveServer('auto') }}
                 className={`w-full text-left px-3 py-2.5 rounded-lg border transition-colors ${
-                  !localStorage.getItem('trident_server_id')
+                  !(typeof window !== 'undefined' && localStorage.getItem('trident_server_id'))
                     ? 'border-primary/30 bg-primary/5'
                     : 'border-border hover:bg-accent'
                 }`}
@@ -1528,6 +1557,12 @@ export function ChatView() {
     truncateMessagesFrom,
     isGenerating,
     setIsGenerating,
+    progressStage,
+    setProgressStage,
+    progressPercent,
+    setProgressPercent,
+    isSearching,
+    setIsSearching,
     activeAgent,
     setActiveAgent,
     addTokens,
@@ -1597,6 +1632,53 @@ export function ChatView() {
     }
 
     setIsGenerating(true)
+    setProgressStage('connecting')
+    setProgressPercent(0)
+    setIsSearching(false)
+
+    // Generate a requestId to correlate the progress stream with the pipeline
+    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+    // v1.1: Start SSE progress stream for live updates
+    let progressAborted = false
+    const progressStream = fetch('/api/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requestId,
+      }),
+    }).then(async (res) => {
+      if (!res.ok || !res.body) return
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      try {
+        while (!progressAborted) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split('\n')
+          buffer = lines.pop() || ''
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue
+            try {
+              const event = JSON.parse(line.slice(6))
+              if (event.type === 'status' || event.type === 'progress') {
+                setProgressStage(event.message || event.stage || null)
+                if (event.progress) setProgressPercent(event.progress)
+              }
+              if (event.type === 'search') {
+                setIsSearching(true)
+                setProgressStage(`Searching: ${event.query}`)
+              }
+              if (event.type === 'error') {
+                setProgressStage(null)
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    }).catch(() => {})
 
     try {
       // Send at most the last 4 messages, and truncate each one to keep the
@@ -1632,6 +1714,7 @@ export function ChatView() {
         forceOpenRouterSpecialist: retryOpts?.forceOpenRouterSpecialist,
         onQueueUpdate: (update) => setQueueUpdate(update),
         projectFiles,
+        requestId,
       })
 
       if (result.needsModelSwitch) {
@@ -1681,6 +1764,10 @@ export function ChatView() {
     } finally {
       setIsGenerating(false)
       setQueueUpdate(null)
+      setProgressStage(null)
+      setProgressPercent(0)
+      setIsSearching(false)
+      progressAborted = true
     }
   }
 
@@ -1906,6 +1993,9 @@ export function ChatView() {
                     agent={activeAgent || 'game_coder'}
                     useTritos={modelChoice === 'tritos'}
                     queueUpdate={queueUpdate}
+                    progressStage={progressStage}
+                    progressPercent={progressPercent}
+                    isSearching={isSearching}
                     onLeaveQueue={async () => {
                       if (queueUpdate?.ticketId) {
                         await leaveQueue(queueUpdate.ticketId)

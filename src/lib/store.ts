@@ -268,6 +268,15 @@ interface AppState {
   truncateMessagesFrom: (convId: string, messageId: string) => void
   isGenerating: boolean
   setIsGenerating: (v: boolean) => void
+  /** Current progress stage during AI generation (for live progress stream) */
+  progressStage: string | null
+  setProgressStage: (v: string | null) => void
+  /** Progress percentage (0-100) during AI generation */
+  progressPercent: number
+  setProgressPercent: (v: number) => void
+  /** Whether web search is being performed */
+  isSearching: boolean
+  setIsSearching: (v: boolean) => void
   activeAgent: string | null
   setActiveAgent: (agent: string | null) => void
   tokensUsed: number
@@ -366,6 +375,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   isGenerating: false,
   setIsGenerating: (v) => set({ isGenerating: v }),
+  progressStage: null,
+  setProgressStage: (v) => set({ progressStage: v }),
+  progressPercent: 0,
+  setProgressPercent: (v) => set({ progressPercent: v }),
+  isSearching: false,
+  setIsSearching: (v) => set({ isSearching: v }),
   activeAgent: null,
   setActiveAgent: (agent) => set({ activeAgent: agent }),
   tokensUsed: persisted.used,

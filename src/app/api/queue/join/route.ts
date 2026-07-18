@@ -3,6 +3,7 @@ import { isQueueConfigured, joinQueue, triggerWorker } from '@/lib/queue'
 import { runChat, runChatTritos, getServers, ModelUnavailableError } from '../../trident-chat/route'
 import { auth } from '@/auth'
 import { getOrCreateUser } from '@/lib/auth-helpers'
+import { createProgressEntry, addProgressEvent, markProgressComplete } from '@/lib/progress-store'
 
 export const maxDuration = 60
 
@@ -21,7 +22,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const body = await req.json()
-    const { message, agent, history, thinkingLevel, model, scale, forceOpenRouterSpecialist, serverId, customKey, projectFiles } = body as {
+    const { message, agent, history, thinkingLevel, model, scale, forceOpenRouterSpecialist, serverId, customKey, projectFiles, requestId } = body as {
       message: string
       agent: string | null
       history: { role: string; content: string }[]
@@ -32,6 +33,7 @@ export async function POST(req: NextRequest) {
       serverId?: string
       customKey?: string
       projectFiles?: any[]
+      requestId?: string
     }
 
     if (!message || typeof message !== 'string') {
@@ -56,6 +58,11 @@ export async function POST(req: NextRequest) {
     }
 
     // ─── Queue path: create ticket ─────────────────────────────────────────
+    // ─── Progress: create progress entry for queue path ────────────────────
+    if (requestId) {
+      createProgressEntry(requestId)
+      addProgressEvent(requestId, { type: 'status', stage: 'connecting', message: 'Queuing request...', progress: 0 })
+    }
     const queueRequest = {
       message,
       agent: agent ?? null,
@@ -92,7 +99,13 @@ export async function POST(req: NextRequest) {
  * KV isn't configured, or when the queue is explicitly disabled.
  */
 async function runDirectPipeline(body: any, requestStartTime: number): Promise<NextResponse> {
-  const { message, agent, history, thinkingLevel, model, scale, forceOpenRouterSpecialist, serverId, customKey, projectFiles } = body
+  const { message, agent, history, thinkingLevel, model, scale, forceOpenRouterSpecialist, serverId, customKey, projectFiles, requestId } = body
+
+  // ─── Progress: create progress entry for direct pipeline ───────────────
+  if (requestId) {
+    createProgressEntry(requestId)
+    addProgressEvent(requestId, { type: 'status', stage: 'connecting', message: 'Connecting to AI service...', progress: 0 })
+  }
 
   let servers = getServers()
   if (customKey && customKey.trim()) {
@@ -121,18 +134,35 @@ async function runDirectPipeline(body: any, requestStartTime: number): Promise<N
         message, agent ?? null, history || [], servers, resolvedScale,
         !!forceOpenRouterSpecialist, requestStartTime,
         projectFiles || [], followUpCheck.isFollowUp,
+        requestId || '',
       )
-      return NextResponse.json({ ...result, model: 'tritos', scale: resolvedScale, tritosMode: true, isFollowUp: followUpCheck.isFollowUp })
+      // ─── Progress: result ──────────────────────────────────────────────
+      if (requestId) {
+        addProgressEvent(requestId, { type: 'result', progress: 100 })
+        markProgressComplete(requestId)
+      }
+      return NextResponse.json({ ...result, requestId, model: 'tritos', scale: resolvedScale, tritosMode: true, isFollowUp: followUpCheck.isFollowUp })
     } else {
       const result = await runChat(
         message, agent ?? null, history || [], thinkingLevel ?? 0, servers,
         !!forceOpenRouterSpecialist, requestStartTime,
         projectFiles || [], followUpCheck.isFollowUp,
+        requestId || '',
       )
-      return NextResponse.json({ ...result, model: 'normal', isFollowUp: followUpCheck.isFollowUp })
+      // ─── Progress: result ──────────────────────────────────────────────
+      if (requestId) {
+        addProgressEvent(requestId, { type: 'result', progress: 100 })
+        markProgressComplete(requestId)
+      }
+      return NextResponse.json({ ...result, requestId, model: 'normal', isFollowUp: followUpCheck.isFollowUp })
     }
   } catch (e: unknown) {
     if (e instanceof ModelUnavailableError) {
+      // ─── Progress: error ──────────────────────────────────────────────
+      if (requestId) {
+        addProgressEvent(requestId, { type: 'error', message: e.message })
+        markProgressComplete(requestId)
+      }
       return NextResponse.json({
         needsModelSwitch: true,
         modelTrack: e.modelTrack,
@@ -142,6 +172,11 @@ async function runDirectPipeline(body: any, requestStartTime: number): Promise<N
       })
     }
     const errMsg = e instanceof Error ? e.message : 'Unknown error'
+    // ─── Progress: error ──────────────────────────────────────────────
+    if (requestId) {
+      addProgressEvent(requestId, { type: 'error', message: errMsg })
+      markProgressComplete(requestId)
+    }
     return NextResponse.json({ error: errMsg }, { status: 500 })
   }
 }
