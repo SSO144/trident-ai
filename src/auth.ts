@@ -77,11 +77,9 @@ export const authOptions: NextAuthOptions = {
 }
 
 // Export auth function for server-side use (getServerSession wrapper)
+// Using dynamic import to avoid circular deps and satisfy TS no-require rule
 export const auth = () => {
-  // In NextAuth v4, we use getServerSession with authOptions
-  // This is imported lazily to avoid circular deps
-  const { getServerSession } = require('next-auth')
-  return getServerSession(authOptions)
+  return import('next-auth').then(({ getServerSession }) => getServerSession(authOptions))
 }
 
 export default NextAuth(authOptions)

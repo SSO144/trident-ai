@@ -493,8 +493,7 @@ async function performWebSearch(query: string): Promise<{ results: string; engin
     try {
       const ZAI = (await import('z-ai-web-dev-sdk')).default
       const zai = await ZAI.create()
-      const searchArgs: Record<string, unknown> = { query, num: 8 }
-      if (recencyDays) searchArgs.recency_days = recencyDays
+      const searchArgs = { query, num: 8, ...(recencyDays ? { recency_days: recencyDays } : {}) } as any
       const searchResults = await Promise.race([
         zai.functions.invoke('web_search', searchArgs),
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error('ZAI search timeout')), 10000)),
