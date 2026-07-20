@@ -245,6 +245,7 @@ function TypingIndicator({
   progressStage,
   progressPercent,
   isSearching,
+  liveThinking,
 }: {
   agent: string,
   useTritos?: boolean,
@@ -253,6 +254,7 @@ function TypingIndicator({
   progressStage?: string | null,
   progressPercent?: number,
   isSearching?: boolean,
+  liveThinking?: string,
 }) {
   // ─── Queue state: show position + estimated wait ──────────────────────
   if (queueUpdate && queueUpdate.state === 'queued') {
@@ -336,20 +338,22 @@ function TypingIndicator({
 
   // ─── Default: typing dots with progress stage ────────────────────────
   // v1.1: Show live progress stage and percentage when available
+  // v16.3: Also show the live reasoning stream in a collapsible Thinking panel
   const displayStage = progressStage || null
   const displayPercent = progressPercent || 0
+  const hasThinking = !!(liveThinking && liveThinking.trim())
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -8 }}
-      className="flex items-center gap-3 px-4 py-3"
+      className="flex items-start gap-3 px-4 py-3"
     >
       <div className="shrink-0">
         <AgentAvatar useTritos={useTritos} />
       </div>
-      <div className="flex flex-col gap-1.5 px-3 py-2.5 rounded-lg bg-card border border-border">
+      <div className="flex flex-col gap-1.5 px-3 py-2.5 rounded-lg bg-card border border-border max-w-[min(640px,80vw)]">
         <div className="flex items-center gap-2">
           {isSearching ? (
             <Globe className="w-3.5 h-3.5 text-primary animate-pulse" />
@@ -372,8 +376,50 @@ function TypingIndicator({
             />
           </div>
         )}
+        {/* v16.3: Live reasoning stream */}
+        {hasThinking && (
+          <LiveThinkingPanel text={liveThinking!} />
+        )}
       </div>
     </motion.div>
+  )
+}
+
+// ─── v16.3: Live reasoning panel ─────────────────────────────────────────────
+// Streams the model's reasoning text as it arrives. Auto-scrolls to the latest
+// text. Mirrors the styling of the post-hoc ThinkingBlock for consistency.
+function LiveThinkingPanel({ text }: { text: string }) {
+  const [open, setOpen] = useState(true)
+  const scrollRef = useRef<HTMLDivElement>(null)
+
+  // Auto-scroll to the bottom as new text streams in.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (el && open) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [text, open])
+
+  return (
+    <div className="mt-1 rounded-lg border border-border/60 bg-muted/30 overflow-hidden">
+      <button
+        onClick={() => setOpen(!open)}
+        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-muted/50 transition-colors text-left"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-primary/60 shrink-0 animate-pulse" />
+        <span className="font-medium text-[11px]">Thinking</span>
+        <ChevronDown className={`w-3 h-3 ml-auto transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+      {open && (
+        <div
+          ref={scrollRef}
+          className="px-3 pb-3 pt-1 text-[11px] text-muted-foreground/80 whitespace-pre-wrap font-mono leading-relaxed max-h-56 overflow-y-auto border-t border-border/40"
+        >
+          {text}
+          <span className="inline-block w-1.5 h-3 bg-primary/50 ml-0.5 animate-pulse align-middle" />
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -799,7 +845,9 @@ function ChatMessage({ message, onFollowUp, onSwitchModel, onRegenerate }: { mes
   const [previewOpen, setPreviewOpen] = useState(false)
 
   const { thinking: msgThinking, content: msgContent } = useMemo(() => !isUser ? parseThinking(message.content) : { thinking: '', content: message.content }, [message.content, isUser])
-  const files = useMemo(() => !isUser ? extractFiles(msgContent) : [], [msgContent, isUser])
+  // v16.3: Skip file extraction while the message is still streaming in —
+  // partial code blocks would otherwise flicker the file UI as they grow.
+  const files = useMemo(() => (!isUser && !message.streaming) ? extractFiles(msgContent) : [], [msgContent, isUser, message.streaming])
   // If we have files but NONE of them are previewable in-browser, show a
   // "Generate Web Preview" button so the user can ask the AI to also produce
   // an HTML version they can actually see.
@@ -887,6 +935,16 @@ function ChatMessage({ message, onFollowUp, onSwitchModel, onRegenerate }: { mes
                 </div>
               )}
               {msgThinking && <ThinkingBlock thinking={msgThinking} />}
+              {/* v16.3: Persisted reasoning trace captured during generation */}
+              {!msgThinking && message.thinking && <ThinkingBlock thinking={message.thinking} />}
+              {/* v16.3: Streaming message — show a typing cursor */}
+              {message.streaming && !msgContent && (
+                <div className="flex items-center gap-1.5 py-1">
+                  <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
+                  <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
+                  <div className="typing-dot w-1.5 h-1.5 rounded-full bg-primary" />
+                </div>
+              )}
               <ReactMarkdown
                 components={{
                   pre: ({ children }) => <pre>{children}</pre>,
@@ -1572,6 +1630,13 @@ export function ChatView() {
     normalScale,
     tritosScale,
     setView,
+    // ─── Live reasoning/answer stream (v16.3) ──────────────────────────────
+    liveThinking,
+    setLiveThinking,
+    appendLiveThinking,
+    liveAnswerMessageId,
+    setLiveAnswerMessageId,
+    appendLiveAnswer,
   } = useAppStore()
 
   const [previewAllOpen, setPreviewAllOpen] = useState(false)
@@ -1632,9 +1697,25 @@ export function ChatView() {
     }
 
     setIsGenerating(true)
+    setLiveThinking('')
 
     // Generate a requestId to correlate progress events with the pipeline
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+    // v16.3: Add a placeholder assistant message so streamed answer chunks
+    // have a real bubble to render into progressively. Marked `streaming: true`
+    // so the UI can show a cursor/typing indicator on it while chunks arrive.
+    const streamMsgId = `msg-stream-${Date.now()}`
+    setLiveAnswerMessageId(streamMsgId)
+    addMessage(convId, {
+      id: streamMsgId,
+      role: 'assistant',
+      content: '',
+      timestamp: Date.now(),
+      agent: activeAgent || undefined,
+      tritosMode: modelChoice === 'tritos',
+      streaming: true,
+    })
 
     // v16.2: Use sendChatGroq() directly (like v15 — proven to work).
     // Progress updates are polled in parallel via /api/stream?requestId=...
@@ -1660,6 +1741,17 @@ export function ChatView() {
                 if (event.type === 'search') {
                   setIsSearching(true)
                   setProgressStage(`Searching: ${event.query}`)
+                }
+                // ─── v16.3: Live reasoning stream ─────────────────────────
+                if (event.type === 'thinking' && event.data) {
+                  appendLiveThinking((event.data as { text: string }).text)
+                }
+                // ─── v16.3: Live answer stream ──────────────────────────
+                if (event.type === 'answer' && event.data) {
+                  const chunk = (event.data as { text: string }).text
+                  if (chunk && liveAnswerMessageId && convId) {
+                    appendLiveAnswer(convId, liveAnswerMessageId, chunk)
+                  }
                 }
               }
               pollIndex += data.events.length
@@ -1711,6 +1803,8 @@ export function ChatView() {
       })
 
       if (result.needsModelSwitch) {
+        // Remove the streaming placeholder before adding the error message
+        if (convId && streamMsgId) truncateMessagesFrom(convId, streamMsgId)
         addMessage(convId!, {
           id: `msg-${Date.now()}`,
           role: 'assistant',
@@ -1725,6 +1819,13 @@ export function ChatView() {
         return
       }
 
+      // v16.3: Remove the streaming placeholder and add the final message.
+      // The placeholder was being filled by appendLiveAnswer, but we replace
+      // it with the authoritative result from the server (which may have
+      // been through validation/retry/fix passes).
+      if (convId && streamMsgId) {
+        truncateMessagesFrom(convId, streamMsgId)
+      }
       addMessage(convId!, {
         id: `msg-${Date.now()}`,
         role: 'assistant',
@@ -1734,9 +1835,14 @@ export function ChatView() {
         tritosMode: !!result.tritosMode,
         searchUsed: !!result.searchUsed,
         searchEngine: result.searchEngine,
+        // v16.3: Persist captured reasoning on the message so it can be
+        // re-opened via the ThinkingBlock after generation completes.
+        thinking: result.reasoning || undefined,
       })
       addTokens(result.tokensUsed || 0)
     } catch (err) {
+      // Remove the streaming placeholder on error
+      if (convId && streamMsgId) truncateMessagesFrom(convId, streamMsgId)
       let errMsg = err instanceof Error ? err.message : 'Unknown error'
       // Log the real error so it's visible in the browser console / Vercel logs.
       console.error('[TridentAI] Chat request failed:', err)
@@ -1761,6 +1867,9 @@ export function ChatView() {
       setProgressStage(null)
       setProgressPercent(0)
       setIsSearching(false)
+      // v16.3: Clear live streaming state
+      setLiveThinking('')
+      setLiveAnswerMessageId(null)
     }
   }
 
@@ -1989,6 +2098,7 @@ export function ChatView() {
                     progressStage={progressStage}
                     progressPercent={progressPercent}
                     isSearching={isSearching}
+                    liveThinking={liveThinking}
                     onLeaveQueue={async () => {
                       if (queueUpdate?.ticketId) {
                         await leaveQueue(queueUpdate.ticketId)

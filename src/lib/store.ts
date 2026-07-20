@@ -11,12 +11,19 @@ export interface Message {
   tritosMode?: boolean
   searchUsed?: boolean
   searchEngine?: string
-  // Present when Groq was fully rate-limited and OpenRouter is available as
-  // a backup — renders a "switch backend?" prompt instead of normal content.
+  // Present when Groq was fully rate-limited and OpenRouter is available as a
+  // backup — renders a "switch backend?" prompt instead of normal content.
   needsModelSwitch?: boolean
   modelTrack?: 'normal' | 'tritos'
   canSwitchToOpenRouter?: boolean
   originalUserText?: string
+  // ─── Live reasoning stream (v16.3) ──────────────────────────────────────
+  // The model's captured reasoning trace, surfaced after generation in a
+  // collapsible "Thinking" panel (and streamed live during generation).
+  thinking?: string
+  // True while the assistant message is still receiving streamed answer
+  // chunks — the UI renders a subtle "typing" affordance on it.
+  streaming?: boolean
 }
 
 export interface Conversation {
@@ -277,6 +284,20 @@ interface AppState {
   /** Whether web search is being performed */
   isSearching: boolean
   setIsSearching: (v: boolean) => void
+  // ─── Live reasoning + answer stream (v16.3) ──────────────────────────────
+  // liveThinking accumulates the model's reasoning text as it streams in; it
+  // powers the collapsible "Thinking" panel shown during generation. Cleared
+  // when generation ends.
+  liveThinking: string
+  setLiveThinking: (v: string) => void
+  appendLiveThinking: (chunk: string) => void
+  // The id of the assistant message currently receiving streamed answer
+  // chunks (or null when no message is streaming). Lets the polling loop route
+  // 'answer' events to the correct in-place message update.
+  liveAnswerMessageId: string | null
+  setLiveAnswerMessageId: (v: string | null) => void
+  /** Append a streamed answer chunk to a specific message's content. */
+  appendLiveAnswer: (convId: string, messageId: string, chunk: string) => void
   activeAgent: string | null
   setActiveAgent: (agent: string | null) => void
   tokensUsed: number
@@ -338,6 +359,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
   setActiveConversation: (id) => set({ activeConversationId: id, view: 'chat' }),
+  // ─── Live answer streaming: append a chunk to a message's content in place.
+  // Used by the /api/stream polling loop to render the final response
+  // token-by-token into a placeholder assistant message.
+  appendLiveAnswer: (convId, messageId, chunk) => {
+    if (!chunk) return
+    set((s) => {
+      const updated = s.conversations.map((c) => {
+        if (c.id !== convId) return c
+        return {
+          ...c,
+          messages: c.messages.map((m) =>
+            m.id === messageId ? { ...m, content: m.content + chunk, streaming: true } : m
+          ),
+        }
+      })
+      // Note: deliberately NOT persisting on every chunk — streaming chunks
+      // arrive many times per second and would hammer localStorage. The final
+      // message is persisted when the completed ChatResult replaces it.
+      return { conversations: updated }
+    })
+  },
   renameConversation: (id, title) => {
     const trimmed = title.trim()
     if (!trimmed) return
@@ -381,6 +423,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   setProgressPercent: (v) => set({ progressPercent: v }),
   isSearching: false,
   setIsSearching: (v) => set({ isSearching: v }),
+  // ─── Live reasoning + answer stream state (v16.3) ───────────────────────
+  liveThinking: '',
+  setLiveThinking: (v) => set({ liveThinking: v }),
+  appendLiveThinking: (chunk) => {
+    if (!chunk) return
+    set((s) => ({ liveThinking: s.liveThinking + chunk }))
+  },
+  liveAnswerMessageId: null,
+  setLiveAnswerMessageId: (v) => set({ liveAnswerMessageId: v }),
   activeAgent: null,
   setActiveAgent: (agent) => set({ activeAgent: agent }),
   tokensUsed: persisted.used,

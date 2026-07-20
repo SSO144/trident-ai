@@ -80,6 +80,11 @@ export interface ChatResult {
   model?: 'normal' | 'tritos'
   scale?: TritosScale
   requestId?: string
+  // ─── Live reasoning stream (v16.3) ──────────────────────────────────────
+  // The model's captured reasoning trace. Streamed live to the client via the
+  // progress-store during generation, and also returned here so it can be
+  // persisted on the finished assistant message and re-opened later.
+  reasoning?: string
   // Present instead of the fields above when Groq is fully rate-limited and
   // OpenRouter is available as a backup — the UI should render a "switch
   // backend?" prompt rather than treating this as a hard error.

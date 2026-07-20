@@ -12,7 +12,7 @@ import {
   TRITOS_SCALE_CONFIG,
   type TritosScale,
 } from '@/lib/tritos'
-import { callOpenRouter, isOpenRouterConfigured, OPENROUTER_FALLBACK_MODEL, OPENROUTER_PROMPTFORGE_MODEL } from '@/lib/openrouter'
+import { callOpenRouter, callOpenRouterStreamed, isOpenRouterConfigured, OPENROUTER_FALLBACK_MODEL, OPENROUTER_PROMPTFORGE_MODEL } from '@/lib/openrouter'
 import { callSpecialist, callSpecialistForFix, type SpecialistTier } from '@/lib/provider-router'
 import { detectFollowUp } from '@/lib/followup-detector'
 import { buildFileContext, MODIFICATION_MODE_PROMPT, type ProjectFile } from '@/lib/context-builder'
@@ -23,7 +23,8 @@ import { generatePlan, formatPlanForContext, type Plan } from '@/lib/planner'
 import { critiqueCode, formatCritiqueForFixPrompt } from '@/lib/critic'
 import { getVisualQualityMandate } from '@/lib/visual-mandate'
 import { getOrCreateUser } from '@/lib/auth-helpers'
-import { createProgressEntry, addProgressEvent, markProgressComplete } from '@/lib/progress-store'
+import { createProgressEntry, addProgressEvent, markProgressComplete, addThinkingChunk, addAnswerChunk } from '@/lib/progress-store'
+import { parseSseStream, ThinkParser, getContentDelta, getReasoningDelta } from '@/lib/stream-parse'
 
 // ─── TridentAI server-side chat engine ──────────────────────────────────────
 // All Groq API calls happen here, server-side, using secret keys read from
@@ -792,7 +793,65 @@ Message: {user_message}
 
 Respond with ONLY: ui_2d, 3d_graphics, game_coder, or code_reviewer`
 
-async function callGroq(apiKey: string, model: string, messages: { role: string; content: string }[], thinking: ThinkingParams, timeoutMs = 30000): Promise<string> {
+/** Human-readable label for the current pipeline stage, shown in the live
+ *  Thinking panel. Kept here so the route + wrappers share one source of truth. */
+const STAGE_LABELS: Record<string, string> = {
+  connecting: 'Connecting to AI service…',
+  classifying: 'Understanding your request…',
+  generating: 'Generating response…',
+  validating: 'Validating the output…',
+  testing: 'Testing the code…',
+  fixing: 'Fixing issues…',
+  reviewing: 'Reviewing for bugs…',
+  search: 'Searching the web…',
+}
+
+/** Options for streaming-aware model calls. When `requestId` is set, the call
+ *  streams reasoning + (optionally) answer text into the progress-store so the
+ *  client's polling loop can render it live. When absent, the call behaves
+ *  exactly like the old non-streaming path. */
+interface StreamOptions {
+  requestId?: string
+  /** Stage label key (see STAGE_LABELS) stamped onto emitted thinking events. */
+  stage?: string
+  /** If true, answer deltas are ALSO streamed (not just reasoning). Use only
+   *  for the final specialist pass — streaming throwaway retry/fix iterations
+   *  would just flicker in the UI. */
+  streamAnswer?: boolean
+}
+
+/** Result of a streaming model call. `reasoning` is the captured `<think>`
+ *  trace (already stripped from `content`). */
+interface StreamedResult {
+  content: string
+  reasoning: string
+}
+
+/** Backward-compat shim: most callers just want the content string. */
+async function callGroq(
+  apiKey: string,
+  model: string,
+  messages: { role: string; content: string }[],
+  thinking: ThinkingParams,
+  timeoutMs = 30000,
+  streamOpts: StreamOptions = {},
+): Promise<string> {
+  const result = await callGroqStreamed(apiKey, model, messages, thinking, timeoutMs, streamOpts)
+  return result.content
+}
+
+/** Streaming variant that returns both content and captured reasoning. */
+async function callGroqStreamed(
+  apiKey: string,
+  model: string,
+  messages: { role: string; content: string }[],
+  thinking: ThinkingParams,
+  timeoutMs = 30000,
+  streamOpts: StreamOptions = {},
+): Promise<StreamedResult> {
+  const { requestId = '', stage = 'generating', streamAnswer = false } = streamOpts
+  const wantsStream = !!requestId
+
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   const res = await fetch(GROQ_API, {
@@ -808,6 +867,9 @@ async function callGroq(apiKey: string, model: string, messages: { role: string;
       temperature: thinking.temperature,
       max_tokens: thinking.maxTokens,
       top_p: thinking.topP,
+      // Only request SSE streaming when a live consumer (requestId) exists.
+      // Otherwise keep the original non-streaming path intact.
+      ...(wantsStream ? { stream: true } : {}),
     }),
   }).finally(() => clearTimeout(timeout))
 
@@ -816,8 +878,57 @@ async function callGroq(apiKey: string, model: string, messages: { role: string;
     throw new Error(`Groq API error: ${res.status} ${errText}`)
   }
 
-  const data = await res.json()
-  return data.choices?.[0]?.message?.content?.trim() || ''
+  // ─── Non-streaming path (unchanged behavior) ───────────────────────────
+  if (!wantsStream || !res.body) {
+    const data = await res.json()
+    const raw = data.choices?.[0]?.message?.content?.trim() || ''
+    // Capture <think> if present, but strip from content for compat.
+    const parser = new ThinkParser()
+    let reasoning = ''
+    let content = ''
+    for (const piece of chunkString(raw, 64)) {
+      const split = parser.push(piece)
+      content += split.answer
+      reasoning += split.reasoning
+    }
+    return { content: content.trim(), reasoning: reasoning.trim() }
+  }
+
+  // ─── Streaming path: read SSE deltas, split reasoning/answer live ──────
+  const parser = new ThinkParser()
+  let content = ''
+  let reasoning = ''
+  for await (const chunk of parseSseStream(res.body)) {
+    // Some providers stream reasoning via a dedicated field (R1); others
+    // embed it inline as <think> tags (Qwen3, DeepSeek-V3). Handle both.
+    const reasoningDelta = getReasoningDelta(chunk)
+    if (reasoningDelta) {
+      reasoning += reasoningDelta
+      addThinkingChunk(requestId, stage, reasoningDelta)
+      continue
+    }
+    const contentDelta = getContentDelta(chunk)
+    if (!contentDelta) continue
+    const split = parser.push(contentDelta)
+    if (split.reasoning) {
+      reasoning += split.reasoning
+      addThinkingChunk(requestId, stage, split.reasoning)
+    }
+    if (split.answer) {
+      content += split.answer
+      if (streamAnswer) addAnswerChunk(requestId, split.answer)
+    }
+  }
+
+  return { content: content.trim(), reasoning: reasoning.trim() }
+}
+
+/** Helper: split a string into N-sized pieces (for parser chunking). */
+function chunkString(s: string, size: number): string[] {
+  if (size <= 0) return [s]
+  const out: string[] = []
+  for (let i = 0; i < s.length; i += size) out.push(s.slice(i, i + size))
+  return out
 }
 
 async function routeTask(apiKey: string, userMessage: string): Promise<string> {
@@ -858,6 +969,9 @@ interface ChatResult {
   serverName?: string
   testVerdict?: 'pass' | 'fix-needed' | 'skipped' | 'no-code'
   testFixesApplied?: number
+  // v16.3: Captured reasoning trace, surfaced live during generation and
+  // persisted on the finished message.
+  reasoning?: string
 }
 
 const MAX_RETRIES = 1  // v1.2: reduced from 2 — timeout protection
@@ -946,6 +1060,9 @@ export async function runChat(
   const thinking = getThinkingParams(thinkingLevel)
   let bestContent = ''  // v1.2: Track best output so far for timeout fallback
   let apiCallCount = 0  // v1.2: Safety cap on total API calls per request
+  // v16.3: Captured reasoning trace from the specialist pass, returned on the
+  // ChatResult so the client can persist + re-open it after generation.
+  let capturedReasoning = ''
 
   // v0.5: Build file context for follow-ups. If the user is modifying
   // existing code, prepend the current project files so the specialist
@@ -974,12 +1091,14 @@ export async function runChat(
     const isReviewer = agentKey === 'code_reviewer'
     const systemPrompt = (isReviewer ? CODE_REVIEWER_PROMPT : buildSystemPrompt(thinking.tier, agentKey)) + modificationSuffix
     const messages = buildBudgetedMessages(systemPrompt, history, effectiveMessage, thinking.tier)
-    const content = await callOpenRouter(OPENROUTER_FALLBACK_MODEL, messages, {
+    if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'generating', message: 'Generating response...', progress: 30 })
+    const orResult = await callOpenRouterStreamed(OPENROUTER_FALLBACK_MODEL, messages, {
       temperature: thinking.temperature,
       maxTokens: thinking.maxTokens,
       topP: thinking.topP,
       timeoutMs: callBudgetMs(timeLeft),
-    })
+    }, { requestId, stage: 'generating', streamAnswer: true })
+    const content = orResult.content
     let displayContent = content
       .replace(/<<TRIDENT_CONTEXT>>[\s\S]*?<<END_CONTEXT>>\n*/g, '')
       .replace(/<<TRIDENT_CHECK>>[\s\S]*?<<END_CHECK>>\n*/g, '')
@@ -993,6 +1112,7 @@ export async function runChat(
       serverName: 'OpenRouter (backup model)',
       testVerdict: 'skipped',
       testFixesApplied: 0,
+      reasoning: orResult.reasoning || undefined,
     }
   }
 
@@ -1036,8 +1156,12 @@ export async function runChat(
         maxTokens: thinking.maxTokens,
         topP: thinking.topP,
         timeoutMs: callBudgetMs(timeLeft, 6000),
+        requestId,
+        stage: 'generating',
+        streamAnswer: true,
       })
       let content = specialistResult.content
+      if (specialistResult.reasoning) capturedReasoning = specialistResult.reasoning
       bestContent = content
 
       // ─── Validation retry loop (same as non-Ultra) ────────────────────
@@ -1157,6 +1281,7 @@ export async function runChat(
         serverName: specialistResult.serverName,
         testVerdict,
         testFixesApplied,
+        reasoning: capturedReasoning || specialistResult.reasoning || undefined,
       }
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e)
@@ -1189,7 +1314,18 @@ export async function runChat(
       if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'generating', message: 'Generating response...', progress: 30 })
 
       apiCallCount++
-      let content = await callGroq(apiKey, SPECIALIST_MODEL, messages, thinking, callBudgetMs(timeLeft))
+      // Primary specialist pass — stream BOTH reasoning and answer live so the
+      // UI shows the Thinking panel and the answer bubble filling in together.
+      // (Subsequent retry/test/fix passes below are NOT streamed — their output
+      // is intermediate and would just flicker in the answer bubble.)
+      let content: string
+      {
+        const streamed = await callGroqStreamed(apiKey, SPECIALIST_MODEL, messages, thinking, callBudgetMs(timeLeft), {
+          requestId, stage: 'generating', streamAnswer: true,
+        })
+        content = streamed.content
+        capturedReasoning = streamed.reasoning || capturedReasoning
+      }
       bestContent = content
 
       // ─── Validation retry loop (compact retry prompt) ──────────────────
@@ -1309,6 +1445,7 @@ export async function runChat(
         serverName: server.name,
         testVerdict,
         testFixesApplied,
+        reasoning: capturedReasoning || undefined,
       }
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e)
@@ -1338,6 +1475,7 @@ export async function runChat(
             tokensUsed: Math.round(content.split(/\s+/).length * 1.3),
             backend: 'groq',
             serverName: `${server.name} (no-history)`,
+            reasoning: capturedReasoning || undefined,
           }
         } catch (e2: unknown) {
           const e2Msg = e2 instanceof Error ? e2.message : String(e2)
@@ -1530,6 +1668,8 @@ export async function runChatTritos(
   const config = TRITOS_SCALE_CONFIG[scale]
   let bestContent = ''  // v1.2: Track best output so far for timeout fallback
   let apiCallCount = 0  // v1.2: Safety cap on total API calls per request
+  // v16.3: Captured reasoning trace from the specialist pass.
+  let capturedReasoning = ''
 
   // v0.5: Build file context for follow-ups (same as runChat).
   const tierKey = `tritos-${scale}`  // 'tritos-standard' | 'tritos-extended' | 'tritos-ultra'
@@ -1640,8 +1780,12 @@ export async function runChatTritos(
         maxTokens: tritosThinking.maxTokens,
         topP: tritosThinking.topP,
         timeoutMs: callBudgetMs(timeLeft, 6000),
+        requestId,
+        stage: 'generating',
+        streamAnswer: true,
       })
       let content = specialistResult.content
+      if (specialistResult.reasoning) capturedReasoning = specialistResult.reasoning
       bestContent = content
 
       // ─── Playtest (now with JSDOM execution testing inside) ────────────
@@ -1732,6 +1876,7 @@ export async function runChatTritos(
         serverName: specialistResult.serverName,
         testVerdict,
         testFixesApplied,
+        reasoning: capturedReasoning || specialistResult.reasoning || undefined,
       }
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e)
@@ -1769,7 +1914,15 @@ export async function runChatTritos(
       if (requestId) addProgressEvent(requestId, { type: 'status', stage: 'generating', message: 'Generating response...', progress: 30 })
 
       apiCallCount++
-      let content = await callGroq(apiKey, SPECIALIST_MODEL, specialistMessages, tritosThinking, callBudgetMs(timeLeft))
+      // Primary specialist pass — stream reasoning + answer live.
+      let content: string
+      {
+        const streamed = await callGroqStreamed(apiKey, SPECIALIST_MODEL, specialistMessages, tritosThinking, callBudgetMs(timeLeft), {
+          requestId, stage: 'generating', streamAnswer: true,
+        })
+        content = streamed.content
+        capturedReasoning = streamed.reasoning || capturedReasoning
+      }
       bestContent = content
 
       // ─── Playtest (scale-aware: Ultra also runs the edge-case persona) ────
@@ -1861,6 +2014,7 @@ export async function runChatTritos(
         serverName: `${server.name} (tritos-${scale})`,
         testVerdict,
         testFixesApplied,
+        reasoning: capturedReasoning || undefined,
       }
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e)

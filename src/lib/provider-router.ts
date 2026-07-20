@@ -26,7 +26,9 @@
 //   TRIDENT_ULTRA_MODEL                         (optional override, default: see openrouter.ts FREE_MODEL_CHAIN)
 //   TRIDENT_SPECIALIST_FALLBACK_MODEL           (optional override, default: see openrouter.ts FREE_MODEL_CHAIN)
 
-import { callOpenRouter, isOpenRouterConfigured, OPENROUTER_FALLBACK_MODEL } from './openrouter'
+import { callOpenRouter, callOpenRouterStreamed, isOpenRouterConfigured, OPENROUTER_FALLBACK_MODEL } from './openrouter'
+import { parseSseStream, ThinkParser, getContentDelta, getReasoningDelta } from './stream-parse'
+import { addThinkingChunk, addAnswerChunk } from './progress-store'
 
 const GROQ_API = 'https://api.groq.com/openai/v1/chat/completions'
 const GROQ_SPECIALIST_MODEL = 'openai/gpt-oss-120b'
@@ -61,12 +63,22 @@ export interface SpecialistCallOptions {
   maxTokens?: number
   /** Top-p override. */
   topP?: number
+  // ─── Live reasoning/answer streaming (v16.3) ──────────────────────────────
+  /** When set, reasoning + (if streamAnswer) answer tokens are forwarded to
+   *  the progress-store for live UI rendering. Absent → non-streaming. */
+  requestId?: string
+  /** Stage label key stamped onto emitted thinking events. */
+  stage?: string
+  /** If true, answer deltas are also streamed (use only on final passes). */
+  streamAnswer?: boolean
 }
 
 export interface SpecialistCallResult {
   content: string
   backend: 'groq' | 'openrouter-ultra' | 'openrouter-fallback'
   serverName: string
+  /** Captured reasoning trace (v16.3). */
+  reasoning?: string
 }
 
 interface GroqServer {
@@ -130,7 +142,11 @@ async function callGroq(
   model: string,
   messages: { role: string; content: string }[],
   opts: SpecialistCallOptions,
-): Promise<string> {
+): Promise<{ content: string; reasoning: string }> {
+  const requestId = opts.requestId || ''
+  const stage = opts.stage || 'generating'
+  const streamAnswer = opts.streamAnswer ?? false
+  const wantsStream = !!requestId
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30000)
   try {
@@ -147,14 +163,53 @@ async function callGroq(
         temperature: opts.temperature ?? 0.6,
         max_tokens: opts.maxTokens ?? 4000,
         top_p: opts.topP ?? 0.9,
+        ...(wantsStream ? { stream: true } : {}),
       }),
     })
     if (!res.ok) {
       const errText = await res.text()
       throw new Error(`Groq API error: ${res.status} ${errText}`)
     }
-    const data = await res.json()
-    return data.choices?.[0]?.message?.content?.trim() || ''
+
+    // ─── Non-streaming path (unchanged behavior) ─────────────────────────
+    if (!wantsStream || !res.body) {
+      const data = await res.json()
+      const raw = (data.choices?.[0]?.message?.content ?? '').trim() || ''
+      const parser = new ThinkParser()
+      let content = ''
+      let reasoning = ''
+      for (let i = 0; i < raw.length; i += 64) {
+        const split = parser.push(raw.slice(i, i + 64))
+        content += split.answer
+        reasoning += split.reasoning
+      }
+      return { content: content.trim(), reasoning: reasoning.trim() }
+    }
+
+    // ─── Streaming path: read SSE deltas ─────────────────────────────────
+    const parser = new ThinkParser()
+    let content = ''
+    let reasoning = ''
+    for await (const chunk of parseSseStream(res.body)) {
+      const reasoningDelta = getReasoningDelta(chunk)
+      if (reasoningDelta) {
+        reasoning += reasoningDelta
+        addThinkingChunk(requestId, stage, reasoningDelta)
+        continue
+      }
+      const contentDelta = getContentDelta(chunk)
+      if (!contentDelta) continue
+      const split = parser.push(contentDelta)
+      if (split.reasoning) {
+        reasoning += split.reasoning
+        addThinkingChunk(requestId, stage, split.reasoning)
+      }
+      if (split.answer) {
+        content += split.answer
+        if (streamAnswer) addAnswerChunk(requestId, split.answer)
+      }
+    }
+    return { content: content.trim(), reasoning: reasoning.trim() }
   } finally {
     clearTimeout(timeout)
   }
@@ -217,15 +272,17 @@ export async function callSpecialist(
       )
     }
     const model = pickOpenRouterModel(tier)
+    const streamOpts = { requestId: opts.requestId, stage: opts.stage, streamAnswer: opts.streamAnswer }
     try {
-      const content = await callOpenRouter(model, messages, {
+      const result = await callOpenRouterStreamed(model, messages, {
         temperature: opts.temperature ?? 0.6,
         maxTokens: opts.maxTokens ?? 8000,
         topP: opts.topP ?? 0.9,
         timeoutMs: opts.timeoutMs ?? 45000,
-      })
+      }, streamOpts)
       return {
-        content,
+        content: result.content,
+        reasoning: result.reasoning || undefined,
         backend: 'openrouter-ultra',
         serverName: `OpenRouter (${model.split('/').pop()})`,
       }
@@ -233,14 +290,15 @@ export async function callSpecialist(
       // R1 might be unavailable — try V3 as a last resort.
       if (model !== SPECIALIST_FALLBACK_MODEL) {
         console.warn(`[ProviderRouter] Ultra model ${model} failed, trying fallback ${SPECIALIST_FALLBACK_MODEL}:`, e instanceof Error ? e.message : e)
-        const content = await callOpenRouter(SPECIALIST_FALLBACK_MODEL, messages, {
+        const result = await callOpenRouterStreamed(SPECIALIST_FALLBACK_MODEL, messages, {
           temperature: opts.temperature ?? 0.6,
           maxTokens: opts.maxTokens ?? 8000,
           topP: opts.topP ?? 0.9,
           timeoutMs: opts.timeoutMs ?? 45000,
-        })
+        }, streamOpts)
         return {
-          content,
+          content: result.content,
+          reasoning: result.reasoning || undefined,
           backend: 'openrouter-ultra',
           serverName: `OpenRouter (${SPECIALIST_FALLBACK_MODEL.split('/').pop()}, fallback)`,
         }
@@ -254,10 +312,11 @@ export async function callSpecialist(
 
   for (const server of servers) {
     try {
-      const content = await callGroq(server.key, GROQ_SPECIALIST_MODEL, messages, opts)
+      const result = await callGroq(server.key, GROQ_SPECIALIST_MODEL, messages, opts)
       return {
-        content,
-        backend: 'groq',
+        content: result.content,
+        reasoning: result.reasoning || undefined,
+        backend: 'groq' as const,
         serverName: server.name,
       }
     } catch (e) {
@@ -283,6 +342,8 @@ export async function callSpecialist(
     const fallbackModel = SPECIALIST_FALLBACK_MODEL
     console.log(`[ProviderRouter] All Groq servers failed, falling back to OpenRouter ${fallbackModel}`)
     try {
+      // NOTE: fallback pass is not streamed — by the time we get here the
+      // primary streaming pass already failed; re-streaming would double-emit.
       const content = await callOpenRouter(fallbackModel, messages, {
         temperature: opts.temperature ?? 0.6,
         maxTokens: opts.maxTokens ?? 4000,
@@ -291,7 +352,7 @@ export async function callSpecialist(
       })
       return {
         content,
-        backend: 'openrouter-fallback',
+        backend: 'openrouter-fallback' as const,
         serverName: `OpenRouter (${fallbackModel.split('/').pop()}, fallback)`,
       }
     } catch (e) {

@@ -24,6 +24,9 @@
 //   every model in FREE_MODEL_CHAIN is dead, check openrouter.ai/models
 //   (filter: price = free) for current slugs and update the list below.
 
+import { parseSseStream, ThinkParser, getContentDelta, getReasoningDelta } from '@/lib/stream-parse'
+import { addThinkingChunk, addAnswerChunk } from '@/lib/progress-store'
+
 const OPENROUTER_API = 'https://openrouter.ai/api/v1/chat/completions'
 
 // Ordered fallback chain of currently-free (as of July 2026) OpenRouter
@@ -72,7 +75,10 @@ async function callOpenRouterOnce(
   messages: { role: string; content: string }[],
   apiKey: string,
   opts: { temperature?: number; maxTokens?: number; topP?: number; timeoutMs?: number },
-): Promise<string> {
+  streamOpts: OpenRouterStreamOptions = {},
+): Promise<OpenRouterResult> {
+  const { requestId = '', stage = 'generating', streamAnswer = false } = streamOpts
+  const wantsStream = !!requestId
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30000)
 
@@ -93,6 +99,7 @@ async function callOpenRouterOnce(
       temperature: opts.temperature ?? 0.4,
       max_tokens: opts.maxTokens ?? 800,
       top_p: opts.topP ?? 0.9,
+      ...(wantsStream ? { stream: true } : {}),
     }),
   }).finally(() => clearTimeout(timeout))
 
@@ -101,25 +108,85 @@ async function callOpenRouterOnce(
     throw new Error(`OpenRouter error: ${res.status} ${errText}`)
   }
 
-  const data = await res.json()
-  let content = data.choices?.[0]?.message?.content?.trim()
-  if (!content) {
-    throw new Error('OpenRouter returned an empty response')
+  // ─── Non-streaming path (unchanged behavior) ───────────────────────────
+  if (!wantsStream || !res.body) {
+    const data = await res.json()
+    const raw = (data.choices?.[0]?.message?.content ?? '').trim()
+    if (!raw) throw new Error('OpenRouter returned an empty response')
+    // Split reasoning (<think> or reasoning_content) from answer using the
+    // shared parser so the captured reasoning can be surfaced live.
+    const parser = new ThinkParser()
+    let content = ''
+    let reasoning = (data.choices?.[0]?.message?.reasoning_content ?? '').trim()
+    for (let i = 0; i < raw.length; i += 64) {
+      const split = parser.push(raw.slice(i, i + 64))
+      content += split.answer
+      reasoning += split.reasoning
+    }
+    content = content.trim()
+    if (!content) throw new Error('OpenRouter returned an empty response after stripping think blocks')
+    return { content, reasoning: reasoning.trim() }
   }
-  // DeepSeek/R1-style models emit <think>...</think> blocks. Strip them so
-  // downstream parsers see clean output. For non-reasoning models this is a no-op.
-  content = content.replace(/<think>[\s\S]*?<\/think>\s*/gi, '').trim()
-  if (!content) {
-    throw new Error('OpenRouter returned an empty response after stripping think blocks')
+
+  // ─── Streaming path: read SSE deltas ───────────────────────────────────
+  const parser = new ThinkParser()
+  let content = ''
+  let reasoning = ''
+  for await (const chunk of parseSseStream(res.body)) {
+    const reasoningDelta = getReasoningDelta(chunk)
+    if (reasoningDelta) {
+      reasoning += reasoningDelta
+      addThinkingChunk(requestId, stage, reasoningDelta)
+      continue
+    }
+    const contentDelta = getContentDelta(chunk)
+    if (!contentDelta) continue
+    const split = parser.push(contentDelta)
+    if (split.reasoning) {
+      reasoning += split.reasoning
+      addThinkingChunk(requestId, stage, split.reasoning)
+    }
+    if (split.answer) {
+      content += split.answer
+      if (streamAnswer) addAnswerChunk(requestId, split.answer)
+    }
   }
-  return content
+
+  content = content.trim()
+  if (!content) throw new Error('OpenRouter returned an empty response after streaming')
+  return { content, reasoning: reasoning.trim() }
+}
+
+/** Streaming options for OpenRouter calls. See StreamOptions in route.ts. */
+export interface OpenRouterStreamOptions {
+  requestId?: string
+  stage?: string
+  streamAnswer?: boolean
+}
+
+/** Result of an OpenRouter call: content (answer) + captured reasoning. */
+export interface OpenRouterResult {
+  content: string
+  reasoning: string
 }
 
 export async function callOpenRouter(
   model: string,
   messages: { role: string; content: string }[],
   opts: { temperature?: number; maxTokens?: number; topP?: number; timeoutMs?: number } = {},
+  streamOpts: OpenRouterStreamOptions = {},
 ): Promise<string> {
+  const result = await callOpenRouterStreamed(model, messages, opts, streamOpts)
+  return result.content
+}
+
+/** Streaming-aware variant that also returns captured reasoning. */
+export async function callOpenRouterStreamed(
+  model: string,
+  messages: { role: string; content: string }[],
+  opts: { temperature?: number; maxTokens?: number; topP?: number; timeoutMs?: number } = {},
+  streamOpts: OpenRouterStreamOptions = {},
+): Promise<OpenRouterResult> {
   const apiKey = process.env.OPENROUTER_API_KEY
   if (!apiKey || !apiKey.trim()) {
     throw new Error('OpenRouter is not configured (missing OPENROUTER_API_KEY env var)')
@@ -133,7 +200,7 @@ export async function callOpenRouter(
   let lastErr: unknown
   for (let i = 0; i < candidates.length; i++) {
     try {
-      return await callOpenRouterOnce(candidates[i], messages, apiKey, opts)
+      return await callOpenRouterOnce(candidates[i], messages, apiKey, opts, streamOpts)
     } catch (e) {
       lastErr = e
       const errMsg = e instanceof Error ? e.message : String(e)
