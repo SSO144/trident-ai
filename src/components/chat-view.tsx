@@ -1747,10 +1747,13 @@ export function ChatView() {
                   appendLiveThinking((event.data as { text: string }).text)
                 }
                 // ─── v16.3: Live answer stream ──────────────────────────
+                // NOTE: use streamMsgId (a stable local), NOT liveAnswerMessageId
+                // from the store — React state is captured at closure-creation
+                // time here and would be stale (null) for the whole poll loop.
                 if (event.type === 'answer' && event.data) {
                   const chunk = (event.data as { text: string }).text
-                  if (chunk && liveAnswerMessageId && convId) {
-                    appendLiveAnswer(convId, liveAnswerMessageId, chunk)
+                  if (chunk && convId) {
+                    appendLiveAnswer(convId, streamMsgId, chunk)
                   }
                 }
               }
@@ -2078,6 +2081,11 @@ export function ChatView() {
               <div className="max-w-3xl mx-auto py-6 px-4 space-y-1 min-h-full flex flex-col justify-end">
                 <AnimatePresence mode="popLayout">
                   {messages.map((msg, idx) => {
+                    // v16.3: Hide the streaming placeholder while it's still
+                    // empty — the TypingIndicator below (with its Thinking
+                    // panel) is the working indicator. Once answer chunks start
+                    // arriving, the bubble appears and fills in progressively.
+                    if (msg.streaming && !msg.content.trim()) return null
                     const isLastAssistant = msg.role === 'assistant' && !msg.needsModelSwitch && idx === messages.length - 1 && !isGenerating
                     return (
                       <ChatMessage

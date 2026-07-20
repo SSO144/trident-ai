@@ -93,15 +93,25 @@ function scheduleFlush(requestId: string): void {
 }
 
 /** Append a reasoning token/chunk to the live thinking stream. Coalesced —
- *  the client sees it batched on the next flush (~250ms). */
+ *  the client sees it batched on the next flush (~250ms). The FIRST chunk is
+ *  flushed immediately so the user sees the Thinking panel appear instantly. */
 export function addThinkingChunk(requestId: string, stage: string, text: string): void {
   if (!requestId || !text) return
   const entry = store.get(requestId)
   if (!entry) return
+  // First-ever reasoning chunk → emit immediately for instant feedback, then
+  // coalesce the rest. This makes the panel feel "live" instead of lagging
+  // behind the first 250ms flush.
+  const isFirstChunk = !entry.thinkingBuffer && entry.events.every((e) => e.type !== 'thinking')
   entry.thinkingBuffer += text
-  // Stamp the latest stage onto the entry so the flush can attach it.
   ;(entry as ProgressEntry & { lastThinkingStage?: string }).lastThinkingStage = stage
-  scheduleFlush(requestId)
+  if (isFirstChunk) {
+    const now = Date.now()
+    entry.events.push({ type: 'thinking', data: { text: entry.thinkingBuffer }, timestamp: now })
+    entry.thinkingBuffer = ''
+  } else {
+    scheduleFlush(requestId)
+  }
 }
 
 /** Append an answer token/chunk to the live answer stream. */

@@ -860,6 +860,8 @@ async function callGroqStreamed(
     headers: {
       'Authorization': `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
+      // Explicitly accept SSE so proxies/CDNs don't buffer the stream.
+      ...(wantsStream ? { Accept: 'text/event-stream' } : {}),
     },
     body: JSON.stringify({
       model,
